@@ -1,6 +1,7 @@
 // 投出去的球：重力、籃框（圓環）、籃板正面、地板反彈、籃網阻力，以及進球判定。
 // 每秒計算 240 次；常數照 CLAUDE.md 的「球場與物理常數」，碰撞寫法沿用 reference/shoot_game_r128.html。
 // 座標和 court.js 一樣：籃框中心 (0, RIM_HEIGHT, basketZ)，籃板在籃框的 -Z 那側。
+// 全場（給了 farZ）有兩個籃框：碰撞和進球兩個都算；瞄準（rim、理想力道、打板）用「現在進攻的那個」，用 aimAt 切換。
 import * as THREE from 'three'
 import { COURT } from './court.js'
 
@@ -15,9 +16,18 @@ const ROLL_DRAG = 0.8 // 在地上滾的減速（每秒速度乘 e^-ROLL_DRAG）
 const NET_DEPTH = 0.4
 const SCORE_MARGIN = 0.035 // 球心往下穿過籃框高度時，水平距離小於「籃框半徑 − 這個值」才算進
 
-export function createBallPhysics(basketZ) {
-  const rim = new THREE.Vector3(0, COURT.RIM_HEIGHT, basketZ)
-  const boardZ = basketZ - COURT.BOARD_OFFSET
+export function createBallPhysics(basketZ, farZ = null) {
+  // 每個籃框：中心、dir（球場在籃框的哪一側：+1 是 +Z、-1 是 -Z）、籃板正面的 z
+  const makeHoop = (z, dir) => ({ rim: new THREE.Vector3(0, COURT.RIM_HEIGHT, z), dir, boardZ: z - dir * COURT.BOARD_OFFSET })
+  const hoops = [makeHoop(basketZ, 1)]
+  if (farZ !== null) hoops.push(makeHoop(farZ, -1))
+  let aim = hoops[0]
+  // 現在進攻的籃框中心。呼叫端會一直拿著這個向量，換籃框時只改它的值
+  const rim = aim.rim.clone()
+  function aimAt(index) {
+    aim = hoops[index] ?? hoops[0]
+    rim.copy(aim.rim)
+  }
   const board = {
     x0: -COURT.BOARD_WIDTH / 2,
     x1: COURT.BOARD_WIDTH / 2,
@@ -45,7 +55,28 @@ export function createBallPhysics(basketZ) {
     const prevY = b.p.y
     b.v.y -= GRAVITY * dt
     b.p.addScaledVector(b.v, dt)
+    for (const hoop of hoops) stepHoop(b, hoop, prevY)
+    // 地板：落地反彈時水平速度減一些；彈不起來之後就在地上滾，慢慢停下
+    if (b.p.y < BALL_RADIUS) {
+      b.p.y = BALL_RADIUS
+      if (b.v.y < -SETTLE_SPEED) {
+        b.v.y *= -FLOOR_BOUNCE
+        b.v.x *= 0.9
+        b.v.z *= 0.9
+        b.bounces++
+      } else {
+        b.v.y = 0
+        const k = Math.exp(-ROLL_DRAG * dt)
+        b.v.x *= k
+        b.v.z *= k
+      }
+    }
+    if (!b.crossed && prevY >= rim.y && b.p.y < rim.y) b.crossed = { x: b.p.x, z: b.p.z }
+    b.age += dt
+  }
 
+  // 球和一個籃框的碰撞（籃網阻力、籃板、框）與進球判定
+  function stepHoop(b, { rim, dir, boardZ }, prevY) {
     const hx = b.p.x - rim.x
     const hz = b.p.z - rim.z
     const hr = Math.hypot(hx, hz)
@@ -55,15 +86,16 @@ export function createBallPhysics(basketZ) {
       b.v.z *= 0.985
       b.v.y *= 0.997
     }
-    // 籃板正面（球往 -Z 飛過去）
+    // 籃板正面（球往籃板飛過去）：front 是球心在籃板正面前方多遠
     const r = BALL_RADIUS * 0.5
+    const front = (b.p.z - boardZ) * dir
     if (
-      b.v.z < 0 &&
+      b.v.z * dir < 0 &&
       b.p.x > board.x0 - r && b.p.x < board.x1 + r &&
       b.p.y > board.y0 - r && b.p.y < board.y1 + r &&
-      b.p.z - BALL_RADIUS < boardZ && b.p.z > boardZ - 0.05
+      front < BALL_RADIUS && front > -0.05
     ) {
-      b.p.z = boardZ + BALL_RADIUS
+      b.p.z = boardZ + dir * BALL_RADIUS
       b.v.z *= -BOARD_BOUNCE
       b.v.x *= 0.9
       b.v.y *= 0.9
@@ -86,27 +118,8 @@ export function createBallPhysics(basketZ) {
         b.touchedRim = true
       }
     }
-    // 地板：落地反彈時水平速度減一些；彈不起來之後就在地上滾，慢慢停下
-    if (b.p.y < BALL_RADIUS) {
-      b.p.y = BALL_RADIUS
-      if (b.v.y < -SETTLE_SPEED) {
-        b.v.y *= -FLOOR_BOUNCE
-        b.v.x *= 0.9
-        b.v.z *= 0.9
-        b.bounces++
-      } else {
-        b.v.y = 0
-        const k = Math.exp(-ROLL_DRAG * dt)
-        b.v.x *= k
-        b.v.z *= k
-      }
-    }
     // 進球判定：球心往下穿過籃框高度
-    if (!b.crossed && prevY >= rim.y && b.p.y < rim.y) {
-      b.crossed = { x: b.p.x, z: b.p.z }
-      if (hr < COURT.RIM_RADIUS - SCORE_MARGIN) b.scored = true
-    }
-    b.age += dt
+    if (!b.crossed && prevY >= rim.y && b.p.y < rim.y && hr < COURT.RIM_RADIUS - SCORE_MARGIN) b.scored = true
   }
 
   // 前進 delta 秒（拆成每步 1/240 秒）
@@ -135,9 +148,9 @@ export function createBallPhysics(basketZ) {
   // 打板點的左右位置照反彈算（籃板反彈時 z 方向速度乘 BOARD_BOUNCE、x 方向乘 0.9），
   // 高度和飛行時間逐一試算，挑球心最靠近籃框中心、沒碰到籃框的那一組。
   function bankShotVelocity(from) {
-    const front = boardZ + BALL_RADIUS // 球碰到籃板時球心的 z
-    const a = from.z - front
-    const b = rim.z - front
+    const front = aim.boardZ + aim.dir * BALL_RADIUS // 球碰到籃板時球心的 z
+    const a = (from.z - front) * aim.dir
+    const b = (rim.z - front) * aim.dir
     if (a < 0.2) return null
     const k = (0.9 / BOARD_BOUNCE) * (b / a)
     const tx = (rim.x + k * from.x) / (1 + k)
@@ -176,5 +189,5 @@ export function createBallPhysics(basketZ) {
     return '太短了，沒碰到籃框'
   }
 
-  return { rim, launch, update, idealSpeed, launchVelocity, bankShotVelocity, missReason }
+  return { rim, launch, update, idealSpeed, launchVelocity, bankShotVelocity, missReason, aimAt, dir: () => aim.dir }
 }

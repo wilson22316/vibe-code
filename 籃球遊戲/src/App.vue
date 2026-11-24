@@ -6,7 +6,7 @@ import MenuView from './menu/MenuView.vue'
 
 // 動作展示館是開發工具，主選單不顯示：網址加 ?gallery 才進得去
 const isGallery = new URLSearchParams(window.location.search).has('gallery')
-const view = ref('menu') // menu | practice | duel（1 對 1，和練習模式共用畫面）
+const view = ref('menu') // menu | practice | duel（1 對 1）| team（3 對 3）| full（5 對 5）；後四個共用 PracticeView
 </script>
 
 <template>

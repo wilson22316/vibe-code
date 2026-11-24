@@ -3,13 +3,14 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { createGallery } from '../gallery/scene.js'
 import { KITS, loadColors } from '../menu/teamColors.js'
 import { FIXED_CAMERA, LEVELS, SHOT_CLOCK, WIN_SCORE, createDuel } from './duel.js'
-import { createTeamMatch } from './team.js'
+import { FORMATS, createTeamMatch } from './team.js'
 import { createPracticeControls } from './practice.js'
 import { loadRecords, recordGame, saveLevel } from './records.js'
 import { play as playSound, unlock as unlockSound } from './sound.js'
 
 // 練習模式：夜晚半場，操控和 1 對 1 相同（見 practice.js），鏡頭、體力也一樣（PRACTICE_RULES），只是沒有對手、不計分。Esc 暫停。
 // mode 是 'duel' 時是 1 對 1：操控相同，場上多一個 AI 對手，輪流進攻、計分（見 duel.js）。
+// 'team' 是半場 3 對 3、'full' 是全場 5 對 5（都在 team.js，賽制見它的 FORMATS）。
 const props = defineProps({ mode: { type: String, default: 'practice' } })
 const emit = defineEmits(['exit'])
 
@@ -68,8 +69,17 @@ function moment(kind) {
 const match = ref({ you: 0, foe: 0, offense: 'you', fire: { you: false, foe: false } })
 const winner = ref(null) // 'you' 或 'foe'（結果畫面跳出來時才設）
 const level = ref(null) // 選好難度才開始；null 時顯示難度選單
-const versus = props.mode === 'duel' || props.mode === 'team' // 對戰模式（1 對 1、3 對 3）
-const NAMES = props.mode === 'team' ? ['我隊', '對手'] : ['你', '對手']
+const versus = props.mode !== 'practice' // 對戰模式（1 對 1、3 對 3、5 對 5）
+const format = FORMATS[props.mode] ?? null // 3 對 3、5 對 5 的賽制
+const full = Boolean(format?.full) // 全場 5 對 5：計時制，沒有賽末點和絕殺重播
+const LOCK_KEY = 'basketball.team.lock'
+const playerLock = ref(localStorage.getItem(LOCK_KEY) !== '0') // 預設只操作一人；關掉則恢復傳球/防守自動切換全隊
+function togglePlayerLock() {
+  playerLock.value = !playerLock.value
+  localStorage.setItem(LOCK_KEY, playerLock.value ? '1' : '0')
+  duel?.setPlayerLock?.(playerLock.value)
+}
+const NAMES = format ? ['我隊', '對手'] : ['你', '對手']
 const records = ref(loadRecords(props.mode))
 const summary = ref(null) // 賽後數據：{ stats, seconds, grade, records }
 const shotClock = ref(SHOT_CLOCK)
@@ -77,6 +87,7 @@ const stamina = ref(1)
 const tired = ref(false)
 let ended = false // 最後一球進了（結果畫面還沒跳出來）
 let endWinner = null
+let skipReplay = false // 這場結束時不重播（全場是時間到結束，不是絕殺）
 // 重播：tape 是最近幾秒每一格的紀錄（{ t 遊戲時間, you, foe }），replay 是正在重播的進度
 let tape = []
 let gameTime = 0
@@ -84,10 +95,11 @@ let replay = null // { t 播到的遊戲時間, i 目前在 tape 的第幾格 }
 const replaying = ref(false)
 // 計分板最下面那行：要清球時提醒，不然顯示賽末點或獲勝分數
 const boardNote = computed(() => {
+  if (full) return match.value.quarter > format.quarters ? '延長賽' : `第 ${match.value.quarter ?? 1} 節`
   if (match.value.clear) return match.value.offense === 'you' ? '帶出三分線！' : '對手清球中'
   return gamePoint.value ? 'GAME POINT' : `先得 ${WIN_SCORE} 分`
 })
-const gamePoint = computed(() => !winner.value && Math.max(match.value.you, match.value.foe) >= WIN_SCORE - 1)
+const gamePoint = computed(() => !full && !winner.value && Math.max(match.value.you, match.value.foe) >= WIN_SCORE - 1)
 
 // 評價：贏多少、命中率多高
 function gradeGame(won, stats, margin) {
@@ -97,8 +109,8 @@ function gradeGame(won, stats, margin) {
   return margin >= 3 ? 'A' : 'B'
 }
 
-// 1 對 1 用 duel.js、3 對 3 用 team.js，兩個的介面相同（下面都叫 duel）
-const createMatch = props.mode === 'team' ? createTeamMatch : createDuel
+// 1 對 1 用 duel.js、3 對 3 和 5 對 5 用 team.js，兩個的介面相同（下面都叫 duel）
+const createMatch = format ? (options) => createTeamMatch({ ...options, format, playerLock: playerLock.value }) : createDuel
 const duel = versus
   ? createMatch({
         onSound: playSound,
@@ -114,8 +126,9 @@ const duel = versus
             showBanner('BLOCK!')
           } else if (kind === 'fire') showBanner('ON FIRE!', 'fire')
         },
-        onEnd(who, stats) {
+        onEnd(who, stats, options = {}) {
           ended = true
+          skipReplay = options.replay === false
           moment('final')
           showBanner(who === 'you' ? 'YOU WIN!' : 'GAME OVER', who === 'you' ? 'fire' : '')
           const won = who === 'you'
@@ -180,9 +193,14 @@ const seconds = (s) => `${Math.floor(s / 60)}:${pad(Math.floor(s) % 60)}`
 const rate = (s) => (s.shots ? `${Math.round((s.makes / s.shots) * 100)}%` : '—')
 
 // 計分板的時間：這場比賽打了多久（1 對 1 沒有比賽時間限制，所以是往上數）
+// 全場 5 對 5 是計時制：顯示這一節還剩多久
 const elapsed = ref(0)
+const periodLeft = ref(format?.quarterSeconds ?? 0)
 const pad = (n) => String(n).padStart(2, '0')
-const clockText = computed(() => `${pad(Math.floor(elapsed.value / 60) % 100)}:${pad(Math.floor(elapsed.value) % 60)}`)
+const clockText = computed(() => {
+  const t = full ? periodLeft.value : elapsed.value
+  return `${pad(Math.floor(t / 60) % 100)}:${pad(Math.floor(t) % 60)}`
+})
 
 const percent = (x) => `${(x * 100).toFixed(1)}%`
 // 判定區（以理想力道為中心、左右各 half 寬）在蓄力條上的位置
@@ -281,12 +299,17 @@ function frame(delta) {
   if (!duel) return
   if (!winner.value) record(step)
   if (endWinner && !winner.value && slowLeft <= 0) {
-    startReplay()
+    if (skipReplay) winner.value = endWinner
+    else startReplay()
     return
   }
   if (!ended) elapsed.value += Math.min(step, 0.1)
   const left = Math.ceil(duel.shotClock())
   if (left !== shotClock.value) shotClock.value = left
+  if (full) {
+    const period = Math.ceil(duel.gameClock())
+    if (period !== periodLeft.value) periodLeft.value = period
+  }
 }
 
 function onKey(event) {
@@ -306,6 +329,7 @@ onMounted(() => {
   court = createGallery(stage.value, {
     interactive: false,
     setting: 'night-court',
+    fullCourt: full,
     clip: 'Dribble',
     onFrame: frame,
   })
@@ -338,7 +362,7 @@ onBeforeUnmount(() => {
   <div ref="stage" class="stage"></div>
   <p v-if="status" class="status">{{ status }}</p>
 
-  <!-- 1 對 1 的計分板：仿室內 LED 計分板（隊名、分數、球權箭頭、時間）；犯規、暫停、節次之後 5 對 5 再加 -->
+  <!-- 對戰的計分板：仿室內 LED 計分板（隊名、分數、球權箭頭、時間、進攻時間；5 對 5 最下面那行是第幾節）；犯規、暫停還沒做 -->
   <div v-if="duel" class="board" :class="{ point: gamePoint }" aria-hidden="true">
     <div class="side">
       <span class="name" :class="{ fire: match.fire.you }">{{ NAMES[0] }}</span>
@@ -384,7 +408,7 @@ onBeforeUnmount(() => {
     <span><kbd>空白鍵</kbd> 沒球時跳起來搶籃板<template v-if="duel">、封蓋</template></span>
     <span v-if="duel"><kbd>A</kbd> 防守時按住自動跟防</span>
     <span v-if="duel"><kbd>D</kbd> 抄球（防守時）</span>
-    <span v-if="mode === 'team'"><kbd>F</kbd> 傳球（按著方向鍵選隊友）</span>
+    <span v-if="format"><kbd>F</kbd> 傳球（持球時，方向鍵選隊友）／要球（沒球時）</span>
     <span><kbd>左鍵拖曳</kbd> 旋轉視角・<kbd>滾輪</kbd> 縮放</span>
     <span><kbd>V</kbd> 切換視角</span>
     <span><kbd>Esc</kbd> 暫停</span>
@@ -407,7 +431,24 @@ onBeforeUnmount(() => {
       <button v-for="(spec, name) in LEVELS" :key="name" type="button" class="item" @click="startGame(name)">
         {{ spec.label }}<small v-if="name === records.level">上次選的</small>
       </button>
-      <p class="summary">目前 {{ records.streak }} 連勝・最高 {{ records.best }} 連勝<template v-if="records.fastest !== null">・最快 {{ seconds(records.fastest) }} 獲勝</template></p>
+      <div v-if="format" class="item switcher">
+        <span>操控模式</span>
+        <div class="switch-ctrl">
+          <button type="button" class="arrow-btn" aria-label="上一個操控模式" @click="togglePlayerLock">
+            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+              <path d="M10 3.5L5.5 8 10 12.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+          <span class="choice">{{ playerLock ? '只操作自己' : '切換操控全隊' }}</span>
+          <button type="button" class="arrow-btn" aria-label="下一個操控模式" @click="togglePlayerLock">
+            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+              <path d="M6 3.5L10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+        </div>
+      </div>
+      <p v-if="full" class="summary">全場・{{ format.quarters }} 節、每節 {{ seconds(format.quarterSeconds) }}・2 分／3 分・{{ format.shotClock }} 秒進攻時間</p>
+      <p class="summary">目前 {{ records.streak }} 連勝・最高 {{ records.best }} 連勝<template v-if="records.fastest !== null && !full">・最快 {{ seconds(records.fastest) }} 獲勝</template></p>
       <button type="button" class="item" @click="emit('exit')">回主畫面</button>
     </section>
   </div>
@@ -422,7 +463,7 @@ onBeforeUnmount(() => {
         <tbody>
           <tr><th>投籃</th><td>{{ summary.stats.you.makes }}/{{ summary.stats.you.shots }}</td><td>{{ summary.stats.foe.makes }}/{{ summary.stats.foe.shots }}</td></tr>
           <tr><th>命中率</th><td>{{ rate(summary.stats.you) }}</td><td>{{ rate(summary.stats.foe) }}</td></tr>
-          <tr><th>三分線外</th><td>{{ summary.stats.you.twos }}</td><td>{{ summary.stats.foe.twos }}</td></tr>
+          <tr><th>{{ full ? '三分球' : '三分線外' }}</th><td>{{ summary.stats.you.twos }}</td><td>{{ summary.stats.foe.twos }}</td></tr>
           <tr><th>籃板</th><td>{{ summary.stats.you.rebounds }}</td><td>{{ summary.stats.foe.rebounds }}</td></tr>
           <tr><th>抄截</th><td>{{ summary.stats.you.steals }}</td><td>{{ summary.stats.foe.steals }}</td></tr>
           <tr><th>火鍋</th><td>{{ summary.stats.you.blocks }}</td><td>—</td></tr>
@@ -431,7 +472,7 @@ onBeforeUnmount(() => {
       <p class="summary">
         {{ summary.records.streak }} 連勝（最高 {{ summary.records.best }}）
         <b v-if="summary.records.newBest" class="new">新紀錄！</b>
-        <b v-if="summary.records.newFastest" class="new">最快獲勝！</b>
+        <b v-if="summary.records.newFastest && !full" class="new">最快獲勝！</b>
       </p>
       <button type="button" class="item" @click="playAgain">再來一場</button>
       <button type="button" class="item" @click="level = null">換難度</button>
@@ -442,6 +483,22 @@ onBeforeUnmount(() => {
     <section class="panel">
       <h2>暫停</h2>
       <button type="button" class="item" @click="setPaused(false)">{{ duel ? '繼續比賽' : '繼續練習' }}</button>
+      <div v-if="format" class="item switcher">
+        <span>操控模式</span>
+        <div class="switch-ctrl">
+          <button type="button" class="arrow-btn" aria-label="上一個操控模式" @click="togglePlayerLock">
+            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+              <path d="M10 3.5L5.5 8 10 12.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+          <span class="choice">{{ playerLock ? '只操作自己' : '切換操控全隊' }}</span>
+          <button type="button" class="arrow-btn" aria-label="下一個操控模式" @click="togglePlayerLock">
+            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+              <path d="M6 3.5L10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+        </div>
+      </div>
       <button type="button" class="item" @click="emit('exit')">回主畫面</button>
     </section>
   </div>
@@ -873,6 +930,52 @@ h2 {
 
 .item:hover,
 .item:focus-visible {
+  background: #e0733f;
+  color: #fcf9f2;
+}
+
+.switcher {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  cursor: default;
+}
+
+.switcher:hover {
+  background: #fcf9f2;
+  color: #2b201b;
+}
+
+.switch-ctrl {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.switch-ctrl .choice {
+  min-width: 6.5em;
+  font-size: 14px;
+  font-weight: 600;
+  text-align: center;
+  opacity: 0.85;
+}
+
+.arrow-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: rgba(43, 32, 27, 0.1);
+  color: #2b201b;
+  cursor: pointer;
+}
+
+.arrow-btn:hover,
+.arrow-btn:focus-visible {
   background: #e0733f;
   color: #fcf9f2;
 }

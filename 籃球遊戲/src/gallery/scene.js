@@ -4,7 +4,7 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import { clone as cloneSkinned } from 'three/addons/utils/SkeletonUtils.js'
 import { NIGHT_GROUND, createCityRing, createFloodlights, createGrass, createNightDome, createSky } from './backdrop.js'
-import { createCourt } from '../game/court.js'
+import { COURT, createCourt, farBasketZ } from '../game/court.js'
 
 const MODEL_URL = `${import.meta.env.BASE_URL}models/athlete_game.glb`
 
@@ -92,15 +92,15 @@ const BALL_NODE = 'Ball'
 // 原地移動的動作，遊戲以這些速度（m/s）推動角色腳才不會打滑（見 CLAUDE.md；建置時印出的 move_speeds 為準）
 // 值可以是固定速度，或「動作時間 → 速度」的函式（單次動作速度會變）。
 export const MOVE_SPEEDS = {
-  Sprint: 2.843,
+  Sprint: 2,
   DribbleWalk: 0.979,
-  Jog: 1.99,
-  Run: 3.345,
+  Jog: 1.5,
+  Run: 2.5,
   // 急停：第 8 格雙腳落地前維持 Sprint 速度，第 8～12 格線性降到 0（athlete_anims.py 的 STOP_LAND、STOP_BRAKE）
   StopJump: (t) => 2.843 * Math.min(1, Math.max(0, (12 / 24 - t) / (4 / 24))),
   // 上籃：第 11 格起跳前 Sprint 速度，空中 1.895，第 22 格落地後 4 格線性降到 0（athlete_anims.py 的 LAY）
   Layup: (t) => (t < 11 / 24 ? 2.843 : 1.895 * Math.min(1, Math.max(0, (26 / 24 - t) / (4 / 24)))),
-  DefenseSlide: 1.289,
+  DefenseSlide: 1.2,
   // 灌籃：第 11 格起跳前 Sprint 速度，空中 1.516，第 35 格落地後 4 格線性降到 0（athlete_anims.py 的 DUNK）
   Dunk: (t) => (t < 11 / 24 ? 2.843 : 1.516 * Math.min(1, Math.max(0, (39 / 24 - t) / (4 / 24)))),
 }
@@ -125,6 +125,16 @@ const FLOODLIGHTS = [[-9.5, -7.5], [9.5, -7.5], [-9.5, 9], [9.5, 9]]
 const NIGHT_HEMI = { sky: 0x6f78b8, ground: 0x2e3440, intensity: 0.45 * Math.PI }
 const SPOT = { color: 0xffe2b0, intensity: 0.95 * Math.PI, position: [-4.5, 8, 7] }
 const RIM_LIGHT = { color: 0x9fb4ff, intensity: 0.55 * Math.PI, position: [3, 5, -6] }
+// 全場（5 對 5）：另一個籃框的位置、球場中心；大樓那一圈、霧、照明燈、主光都照整個球場的大小重新擺
+export const FAR_BASKET_Z = farBasketZ(NIGHT_BASKET_Z)
+export const FULL_CENTER_Z = (NIGHT_BASKET_Z + FAR_BASKET_Z) / 2
+const FULL = {
+  cityRadius: 32,
+  fog: [30, 70],
+  floodlights: [[-9.5, -7.5], [-9.5, FULL_CENTER_Z], [-9.5, 2 * FULL_CENTER_Z + 7.5], [9.5, -7.5], [9.5, 2 * FULL_CENTER_Z + 7.5]],
+  // 主光：在球場中心左前上方，照得到兩個半場（angle 是光錐的半角）
+  spot: { position: [-7, 20, FULL_CENTER_Z + 5], target: [0, 0.8, FULL_CENTER_Z], angle: 0.85 },
+}
 
 // 白天草地（展示館）：藍天白雲、草地圓盤、只顯示陰影的圓盤
 function addMeadow(scene) {
@@ -150,31 +160,31 @@ function addMeadow(scene) {
 }
 
 // 夜晚球場：夜空與城市剪影、半場球場與籃架、照明燈；主光從左前上方打下來，後方一道冷色輪廓光
-function addNightCourt(scene, gradientMap, outline) {
+function addNightCourt(scene, gradientMap, outline, full = false) {
   // 天空是一顆包住場景的球、大樓是場外的一圈圓筒（見 backdrop.js）；背景色只是墊底
   scene.background = new THREE.Color(NIGHT_GROUND)
   scene.add(createNightDome())
-  scene.fog = new THREE.Fog(NIGHT_GROUND, 14, 34)
+  scene.fog = new THREE.Fog(NIGHT_GROUND, ...(full ? FULL.fog : [14, 34]))
   const material = (hex) => new THREE.MeshToonMaterial({ color: hex, gradientMap })
 
   const ground = new THREE.Mesh(new THREE.CircleGeometry(40, 48), material(NIGHT_GROUND))
   ground.rotation.x = -Math.PI / 2
   ground.position.y = -0.005
   scene.add(ground)
-  const city = createCityRing({ radius: CITY_RADIUS, height: CITY_HEIGHT })
-  city.position.z = NIGHT_BASKET_Z + 6
+  const city = createCityRing({ radius: full ? FULL.cityRadius : CITY_RADIUS, height: CITY_HEIGHT })
+  city.position.z = full ? FULL_CENTER_Z : NIGHT_BASKET_Z + 6
   scene.add(city)
-  const court = createCourt({ basketZ: NIGHT_BASKET_Z, material })
-  const lights = createFloodlights({ positions: FLOODLIGHTS, material })
+  const court = createCourt({ basketZ: NIGHT_BASKET_Z, material, full })
+  const lights = createFloodlights({ positions: full ? FULL.floodlights : FLOODLIGHTS, material })
   for (const group of [court, lights]) {
     group.traverse((o) => o.isMesh && o.userData.outline && o.add(createOutline(o, outline)))
     scene.add(group)
   }
 
   scene.add(new THREE.HemisphereLight(linear(NIGHT_HEMI.sky), linear(NIGHT_HEMI.ground), NIGHT_HEMI.intensity))
-  const spot = new THREE.SpotLight(linear(SPOT.color), SPOT.intensity, 0, 0.42, 0.5, 0)
-  spot.position.set(...SPOT.position)
-  spot.target.position.set(0, 0.8, -1)
+  const spot = new THREE.SpotLight(linear(SPOT.color), SPOT.intensity, 0, full ? FULL.spot.angle : 0.42, 0.5, 0)
+  spot.position.set(...(full ? FULL.spot.position : SPOT.position))
+  spot.target.position.set(...(full ? FULL.spot.target : [0, 0.8, -1]))
   spot.castShadow = true
   spot.shadow.mapSize.set(2048, 2048)
   spot.shadow.radius = 4
@@ -187,10 +197,10 @@ function addNightCourt(scene, gradientMap, outline) {
 // options：interactive 是否能拖曳旋轉鏡頭；clip 一開始播的動作；view 鏡頭位置與注視點；
 // setting 場景：'meadow' 白天草地（展示館）、'night-court' 夜晚球場（主畫面）；
 // onFrame(delta) 每格呼叫一次：有的話由呼叫端（主畫面的導播）自己擺角色與鏡頭，展示館的「前進」不作用；
-// viewShift 畫面中心往右移的比例（0～0.5），左邊留給選單
+// viewShift 畫面中心往右移的比例（0～0.5），左邊留給選單；fullCourt 夜晚球場用全場（5 對 5）
 export function createGallery(
   container,
-  { interactive = true, clip = DEFAULT_CLIP, view = null, setting = 'meadow', onFrame = null, viewShift = 0 } = {},
+  { interactive = true, clip = DEFAULT_CLIP, view = null, setting = 'meadow', onFrame = null, viewShift = 0, fullCourt = false } = {},
 ) {
   const renderer = new THREE.WebGLRenderer({ antialias: true })
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
@@ -200,7 +210,7 @@ export function createGallery(
   const scene = new THREE.Scene()
   const gradientMap = createToonGradient()
   const outline = createOutlineMaterial()
-  if (setting === 'night-court') addNightCourt(scene, gradientMap, outline)
+  if (setting === 'night-court') addNightCourt(scene, gradientMap, outline, fullCourt)
   else addMeadow(scene)
 
   const camera = new THREE.PerspectiveCamera(35, 1, 0.05, 100)

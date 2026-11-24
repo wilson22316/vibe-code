@@ -1,7 +1,7 @@
-// 對戰模式的紀錄（1 對 1、3 對 3 各一份，mode 是 'duel' 或 'team'）：目前連勝、最高連勝、最快獲勝時間（秒）、上次選的難度。
+// 對戰模式的紀錄（1 對 1、3 對 3、5 對 5 各一份，mode 是 'duel'、'team' 或 'full'）：目前連勝、最高連勝、最快獲勝時間（秒）、上次選的難度。
 // 存在瀏覽器的 localStorage；讀不到（無痕模式等）就當作沒有紀錄。
 
-const STORAGE_KEYS = { duel: 'basketball.duelRecords', team: 'basketball.teamRecords' }
+const STORAGE_KEYS = { duel: 'basketball.duelRecords', team: 'basketball.teamRecords', full: 'basketball.fullRecords' }
 const EMPTY = { streak: 0, best: 0, fastest: null, level: 'normal' }
 
 export function loadRecords(mode = 'duel') {

@@ -1,5 +1,6 @@
-// 半場球場與籃架：地面畫線、籃框、籃板、籃網、籃架。主畫面背景與之後的練習模式共用。
+// 球場與籃架：地面畫線、籃框、籃板、籃網、籃架。主畫面、練習模式、1 對 1、3 對 3 用半場；5 對 5 用全場（full）。
 // 座標：Y 朝上、公尺。籃框中心在 (0, RIM_HEIGHT, basketZ)，球場往 +Z 延伸（籃板在籃框的 -Z 那側）。
+// 全場時另一個籃框在 farBasketZ(basketZ)，整組籃架繞球場中心轉 180 度（籃板在籃框的 +Z 那側）。
 // 尺寸照 CLAUDE.md 的球場常數；地面畫線照 FIBA 規格。
 import * as THREE from 'three'
 
@@ -39,9 +40,12 @@ const COLORS = {
   fenceMesh: '#aebccd', // 圍欄的鐵絲網
 }
 
+// 全場時另一端籃框中心的 z
+export const farBasketZ = (basketZ) => basketZ + 2 * (COURT.HALF_LENGTH - COURT.BASKET_TO_BASELINE)
+
 const LINE_WIDTH = 0.05
 const RUNOFF = 3.0 // 球場外鋪面的寬度（公尺）；外緣是圍欄
-// 圍欄：圍住兩側和籃架後方（中線那側不圍，鏡頭在那邊）。高度、柱子間距、鐵絲網菱形格的大小（公尺）
+// 圍欄：圍住兩側和籃架後方（中線那側不圍，鏡頭在那邊）；全場時四面都圍（鏡頭在場內）。高度、柱子間距、鐵絲網菱形格的大小（公尺）
 const FENCE_HEIGHT = 3
 const FENCE_POST_GAP = 3
 const FENCE_CELL = 0.3
@@ -114,14 +118,16 @@ function drawCenterEmblem(g, cx, cy, m, courtBottom) {
   g.restore()
 }
 
-// 地面貼圖：世界座標 (x, z) 畫到畫布上，畫布上緣是最靠籃架那側
-function drawCourtTexture(basketZ) {
+// 地面貼圖：世界座標 (x, z) 畫到畫布上，畫布上緣是最靠籃架那側。
+// full：全場，另外半場是這半場對中線鏡射畫出來的
+function drawCourtTexture(basketZ, full = false) {
   const C = COURT
   const baseline = basketZ - C.BASKET_TO_BASELINE
   const x0 = -C.HALF_WIDTH - RUNOFF
   const z0 = baseline - RUNOFF
   const width = 2 * (C.HALF_WIDTH + RUNOFF)
-  const length = C.HALF_LENGTH + 2 * RUNOFF
+  const courtLength = (full ? 2 : 1) * C.HALF_LENGTH
+  const length = courtLength + 2 * RUNOFF
   const canvas = document.createElement('canvas')
   canvas.width = Math.round(width * PX_PER_M)
   canvas.height = Math.round(length * PX_PER_M)
@@ -135,16 +141,30 @@ function drawCourtTexture(basketZ) {
   // 場線外圍 0.48 m 的深色邊框帶，框出球場輪廓
   const apron = 0.48
   g.fillStyle = COLORS.apron
-  g.fillRect(px(-C.HALF_WIDTH - apron), pz(baseline - apron), m(2 * (C.HALF_WIDTH + apron)), m(C.HALF_LENGTH + 2 * apron))
-  g.fillStyle = COLORS.court
-  g.fillRect(px(-C.HALF_WIDTH), pz(baseline), m(2 * C.HALF_WIDTH), m(C.HALF_LENGTH))
-  g.fillStyle = COLORS.key
-  g.fillRect(px(-C.KEY_HALF_WIDTH), pz(baseline), m(2 * C.KEY_HALF_WIDTH), m(C.FREE_THROW))
+  g.fillRect(px(-C.HALF_WIDTH - apron), pz(baseline - apron), m(2 * (C.HALF_WIDTH + apron)), m(courtLength + 2 * apron))
 
   const bx = px(0)
   const bz = pz(basketZ)
   const courtBottom = pz(baseline + C.HALF_LENGTH)
-  drawCenterEmblem(g, bx, courtBottom, m, courtBottom)
+  // 每個半場畫一次：全場的第二次對中線鏡射
+  const eachHalf = (draw) => {
+    for (const mirrored of full ? [false, true] : [false]) {
+      g.save()
+      if (mirrored) {
+        g.translate(0, 2 * courtBottom)
+        g.scale(1, -1)
+      }
+      draw()
+      g.restore()
+    }
+  }
+  eachHalf(() => {
+    g.fillStyle = COLORS.court
+    g.fillRect(px(-C.HALF_WIDTH), pz(baseline), m(2 * C.HALF_WIDTH), m(C.HALF_LENGTH))
+    g.fillStyle = COLORS.key
+    g.fillRect(px(-C.KEY_HALF_WIDTH), pz(baseline), m(2 * C.KEY_HALF_WIDTH), m(C.FREE_THROW))
+    drawCenterEmblem(g, bx, courtBottom, m, courtBottom)
+  })
 
   // 壓克力細顆粒鋪面紋理
   const pattern = createAcrylicPattern(g)
@@ -162,7 +182,7 @@ function drawCourtTexture(basketZ) {
     g.lineTo(px(x), canvas.height)
     g.stroke()
   }
-  for (let z = baseline; z <= baseline + C.HALF_LENGTH + 0.01; z += 3.5) {
+  for (let z = baseline; z <= baseline + courtLength + 0.01; z += 3.5) {
     g.strokeStyle = 'rgba(18,24,34,0.20)'
     g.beginPath()
     g.moveTo(0, pz(z))
@@ -170,6 +190,7 @@ function drawCourtTexture(basketZ) {
     g.stroke()
   }
 
+  eachHalf(() => {
   // 禁區、罰球線與弧頂附近淡淡的球鞋摩擦痕
   const rnd = seeded(41)
   g.lineCap = 'round'
@@ -238,9 +259,12 @@ function drawCourtTexture(basketZ) {
   g.arc(bx, bz, m(C.THREE_RADIUS), a, Math.PI - a)
   g.lineTo(px(-C.THREE_SIDE), pz(baseline))
   g.stroke()
+  })
 
-  // 球場中央微亮、四周界外漸暗，聚焦場上動作並融入夜晚霧色
-  const lightGrad = g.createRadialGradient(bx, pz(basketZ + 4.8), m(3.2), bx, pz(basketZ + 4.8), m(14.5))
+  // 球場中央微亮、四周界外漸暗，聚焦場上動作並融入夜晚霧色（全場時以中圈為中心、範圍加大）
+  const glowZ = full ? courtBottom : pz(basketZ + 4.8)
+  const glowScale = full ? 1.7 : 1
+  const lightGrad = g.createRadialGradient(bx, glowZ, m(3.2 * glowScale), bx, glowZ, m(14.5 * glowScale))
   lightGrad.addColorStop(0, 'rgba(255,245,225,0.04)')
   lightGrad.addColorStop(0.55, 'rgba(18,24,36,0)')
   lightGrad.addColorStop(1, 'rgba(18,24,36,0.34)')
@@ -463,7 +487,7 @@ function createMeshTexture() {
 }
 
 // 圍欄：沿鋪面外緣的兩側和籃架後方，柱子＋頂帽、上中下三道橫桿與半透明鐵絲網，右側中場附近留一個出入口缺口
-function createFence(floor, material) {
+function createFence(floor, material, full = false) {
   const group = new THREE.Group()
   group.name = 'Fence'
   const x1 = floor.width / 2
@@ -473,13 +497,24 @@ function createFence(floor, material) {
   const capMat = material(COLORS.frame)
   const mesh = createMeshTexture()
   // 每一段：[起點 x, z, 終點 x, z]；右側邊線在 z1 - 5.2 ～ z1 - 3.4 留出 1.8 m 進出口
-  const segments = [
-    [-x1, z1, -x1, z0],
-    [-x1, z0, x1, z0],
-    [x1, z0, x1, z1 - 5.2],
-    [x1, z1 - 3.4, x1, z1],
-  ]
+  const segments = full
+    ? [
+        [x1, z1, -x1, z1],
+        [-x1, z1, -x1, z0],
+        [-x1, z0, x1, z0],
+        [x1, z0, x1, z1],
+      ]
+    : [
+        [-x1, z1, -x1, z0],
+        [-x1, z0, x1, z0],
+        [x1, z0, x1, z1 - 5.2],
+        [x1, z1 - 3.4, x1, z1],
+      ]
   for (const [ax, az, bx, bz] of segments) {
+    // 每一段放進自己的群組，記下它在哪條線上、哪邊是圍欄外（全場的鏡頭跑到圍欄外時，team.js 會先不畫擋住鏡頭的那一段）
+    const part = new THREE.Group()
+    part.userData.fence = ax === bx ? { axis: 'x', at: ax, out: Math.sign(ax) } : { axis: 'z', at: az, out: az === z0 ? -1 : 1 }
+    group.add(part)
     const length = Math.hypot(bx - ax, bz - az)
     const angle = Math.atan2(bx - ax, bz - az)
     const mid = new THREE.Vector3((ax + bx) / 2, 0, (az + bz) / 2)
@@ -489,16 +524,16 @@ function createFence(floor, material) {
       const pz = az + ((bz - az) * i) / posts
       const post = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, FENCE_HEIGHT, 8), frame)
       post.position.set(px, FENCE_HEIGHT / 2, pz)
-      group.add(post)
+      part.add(post)
       const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.068, 0.068, 0.04, 8), capMat)
       cap.position.set(px, FENCE_HEIGHT + 0.02, pz)
-      group.add(cap)
+      part.add(cap)
     }
     for (const y of [0.05, FENCE_HEIGHT * 0.5, FENCE_HEIGHT]) {
       const rail = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.06, length), frame)
       rail.position.copy(mid).setY(y)
       rail.rotation.y = angle
-      group.add(rail)
+      part.add(rail)
     }
     const map = mesh.clone()
     map.repeat.set(length / FENCE_CELL, FENCE_HEIGHT / FENCE_CELL)
@@ -508,7 +543,7 @@ function createFence(floor, material) {
     )
     panel.position.copy(mid).setY(FENCE_HEIGHT / 2)
     panel.rotation.y = angle + Math.PI / 2
-    group.add(panel)
+    part.add(panel)
   }
   mesh.dispose()
   return group
@@ -699,12 +734,13 @@ function createShotClockTexture() {
 }
 
 // material(hex) 由呼叫端提供（卡通材質）；需要描邊的網格標上 userData.outline
-export function createCourt({ basketZ = -4.2, material }) {
+// full：全場（兩個籃架 Hoop、Hoop2；第二個籃網叫 Net2）
+export function createCourt({ basketZ = -4.2, material, full = false }) {
   const C = COURT
   const group = new THREE.Group()
   group.name = 'Court'
 
-  const floor = drawCourtTexture(basketZ)
+  const floor = drawCourtTexture(basketZ, full)
   const floorMaterial = material(0xffffff)
   floorMaterial.map = floor.texture
   const ground = new THREE.Mesh(new THREE.PlaneGeometry(floor.width, floor.length), floorMaterial)
@@ -712,15 +748,17 @@ export function createCourt({ basketZ = -4.2, material }) {
   ground.position.copy(floor.center)
   ground.receiveShadow = true
   group.add(ground)
-  group.add(createFence(floor, material))
+  group.add(createFence(floor, material, full))
   group.add(createSidelineProps(floor, material))
 
+  // 籃架的零件都加到 hoop（全場時再做一組，繞球場中心轉 180 度）
+  let hoop = null
   const add = (geometry, hex, position, outline = true) => {
     const mesh = new THREE.Mesh(geometry, material(hex))
     mesh.position.copy(position)
     mesh.castShadow = true
     mesh.userData.outline = outline
-    group.add(mesh)
+    hoop.add(mesh)
     return mesh
   }
 
@@ -732,10 +770,13 @@ export function createCourt({ basketZ = -4.2, material }) {
     mesh.lookAt(b)
     mesh.castShadow = true
     mesh.userData.outline = true
-    group.add(mesh)
+    hoop.add(mesh)
     return mesh
   }
 
+  const buildHoop = () => {
+  hoop = new THREE.Group()
+  group.add(hoop)
   const boardZ = basketZ - C.BOARD_OFFSET
   const boardY = C.BOARD_BOTTOM + C.BOARD_HEIGHT / 2
   const boardThick = 0.03
@@ -748,7 +789,7 @@ export function createCourt({ basketZ = -4.2, material }) {
   )
   glass.position.set(0, boardY, boardCenterZ)
   glass.renderOrder = 2
-  group.add(glass)
+  hoop.add(glass)
 
   // 籃板金屬外框（四邊鋁合金邊條）與下緣橘紅防撞護墊
   const frameBar = 0.04
@@ -772,7 +813,7 @@ export function createCourt({ basketZ = -4.2, material }) {
     new THREE.MeshBasicMaterial({ map: createShotClockTexture() }),
   )
   clockFace.position.set(0, clockY, boardCenterZ + 0.046)
-  group.add(clockFace)
+  hoop.add(clockFace)
 
   // 籃框、彈簧座板與雙側支撐角片
   const rim = add(new THREE.TorusGeometry(C.RIM_RADIUS, C.RIM_TUBE, 10, 36), COLORS.rim, new THREE.Vector3(0, C.RIM_HEIGHT, basketZ))
@@ -790,11 +831,6 @@ export function createCourt({ basketZ = -4.2, material }) {
       COLORS.rim,
     )
   }
-
-  const net = createNet(new THREE.LineBasicMaterial({ color: COLORS.net }))
-  net.position.set(0, C.RIM_HEIGHT, basketZ)
-  net.name = 'Net'
-  group.add(net)
 
   // 重型固定式籃架：水泥底座＋方鋼立柱＋防撞護套＋斜伸懸臂與三角形斜撐＋籃板後方 H 型支撐架
   const poleZ = basketZ - C.BASKET_TO_BASELINE - 1.05
@@ -823,6 +859,25 @@ export function createCourt({ basketZ = -4.2, material }) {
       addStrut(new THREE.Vector3(sx * 0.38, boardY, bracketZ), mount, 0.048, 0.048, COLORS.frame)
       add(new THREE.BoxGeometry(0.08, 0.08, 0.03), COLORS.frame, mount)
     }
+  }
+  return hoop
+  }
+
+  // 籃網不放進 hoop：它的晃動用世界座標算（網子本身是旋轉對稱的，不用跟著轉）
+  const addNet = (name, z) => {
+    const net = createNet(new THREE.LineBasicMaterial({ color: COLORS.net }))
+    net.position.set(0, C.RIM_HEIGHT, z)
+    net.name = name
+    group.add(net)
+  }
+  buildHoop().name = 'Hoop'
+  addNet('Net', basketZ)
+  if (full) {
+    const far = buildHoop()
+    far.name = 'Hoop2'
+    far.rotation.y = Math.PI
+    far.position.z = basketZ + farBasketZ(basketZ) // 繞兩個籃框的中點（球場中心）轉 180 度
+    addNet('Net2', farBasketZ(basketZ))
   }
 
   return group

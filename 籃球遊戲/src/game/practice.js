@@ -8,12 +8,12 @@ import { COURT } from './court.js'
 import { BALL_RADIUS, createBallPhysics } from './ballPhysics.js'
 import { attachFire, createFireGlow } from './fire.js'
 import { createImpactEffects } from './impact.js'
-import { MOVE_SPEEDS, NIGHT_BASKET_Z } from '../gallery/scene.js'
+import { FAR_BASKET_Z, MOVE_SPEEDS, NIGHT_BASKET_Z } from '../gallery/scene.js'
 
 // ===== 可以調整的參數 =====
 // 衝刺速度倍數：1 是動作原本的 2.843 m/s。推動速度和動作播放速度一起乘上這個倍數，腳才不會打滑
 // （倍數太大時跑步動作會變得很急促）。
-export const SPRINT_SPEED_SCALE = 1.75
+export const SPRINT_SPEED_SCALE = 1.5
 // 突破（按 A）：轉向方向鍵的方向、爆發加速 BURST_SECONDS 秒（速度和動作都是衝刺的 BURST_SCALE 倍），
 // 之後 BURST_COOLDOWN 秒內不能再用
 const BURST_SCALE = 1.45
@@ -30,8 +30,12 @@ const TIRED_ERROR = 1.6 // 累了的出手誤差倍數
 // 有出界規則時（rules.bounds）：角色可以踩出邊線、底線多遠（踩出去由對戰模式判出界），球滾到線外多遠才彈回來
 const OUT_SLACK = 0.8
 const OUT_BALL_WALL = 2.5
-// 防守輔助（1 對 1 防守時按住 A）：自己滑步跟到防守位置的最快速度（m/s）
-const GUARD_ASSIST_SPEED = 3.2
+// 防守輔助（防守時按住 A）：近距離滑步盯防的最高速度（對齊 AI 的 1.7 倍滑步上限）；
+// 離防守點超過 GUARD_RECOVER_FROM 就轉身跑步補位（GUARD_RUN_SCALE 倍 Run），進到 GUARD_RECOVER_TO 內切回滑步
+const GUARD_ASSIST_SPEED = MOVE_SPEEDS.DefenseSlide * 1.7
+const GUARD_RECOVER_FROM = 1.5
+const GUARD_RECOVER_TO = 0.6
+const GUARD_RUN_SCALE = 1.45
 // 投籃：仰角（離籃框 2 m 內用 NEAR、6 m 外用 FAR，中間線性變化；近距離弧度太平的話球進框的角度太斜，
 // 會一直彈框）、出手速度範圍（CLAUDE.md：4～13 m/s）、按下空白鍵後力道條從 0 加到滿的秒數
 const SHOT_ANGLE_NEAR = 62
@@ -67,6 +71,7 @@ export const LAYUP_ERROR = { speed: 0.05, side: 3 }
 // =========================
 
 const BASELINE_Z = NIGHT_BASKET_Z - COURT.BASKET_TO_BASELINE
+const FAR_BASELINE_Z = BASELINE_Z + 2 * COURT.HALF_LENGTH // 全場（rules.fullCourt）另一端的底線
 const MARGIN = 0.3 // 離邊線、底線、中線保留的距離
 const START = new THREE.Vector3(0, 0, NIGHT_BASKET_Z + 6.5) // 三分線弧頂內側
 // 鏡頭朝向的點：籃框正後方 6 m。直接朝籃框的話，角色走到籃框旁邊時方向一下轉很大，鏡頭會亂轉；
@@ -180,15 +185,16 @@ export const shotSideError = (grade) => THREE.MathUtils.degToRad(gauss() * SHOT_
 //   collide(position) 自由移動後修正角色位置（不能穿過對手）、laneOpen() 切入路線有沒有被擋住（擋住就不能上籃、灌籃）、
 //   dunkOpen() 切入時能不能灌籃（不能就上籃）、contest(from) 出手時被干擾的程度（隨機誤差乘上這個倍數，1 是沒被干擾）、
 //   onBurst() 玩家用了突破、steal() 玩家伸手抄球（回傳有沒有抄到）、defending() 玩家是不是防守方（站著時用防守站姿）、
-//   fixedCamera 固定鏡頭 { position, target }（有給的話鏡頭不跟拍，↑ 固定是往籃框那一端）、
+//   fixedCamera 固定鏡頭 { position, target, yaw }（有給的話鏡頭不跟拍，↑ 固定是往籃框那一端；target 和 yaw 可以每格改）、
 //   faceTarget() 站著不動時自動面向的位置（防守時面向對手；不用就回傳 null）、
 //   guardSpot() 防守輔助要站的位置（沒持球時按住 A、不按方向鍵，角色自己滑步過去；不能用就回傳 null）、
 //   canShoot() 現在能不能出手（還沒清球時不行）、onDenied() 不能出手時按了空白鍵、
-//   bounds 有沒有出界規則（有的話角色可以踩出邊線和底線）、onBallOut(by) 球出界了（by 是出手的人）、
+//   bounds 有沒有出界規則（有的話角色可以踩出邊線和底線）、onBallOut(by, at) 球出界了（by 是出手的人、at 是出界的位置）、
 //   zoneScale() 蓄力條判定區寬度的倍數（著火時變寬）、
 //   stamina 有沒有體力限制、accuracy(by) 出手誤差的倍數（著火時小於 1）、onFire(by) 這個人是不是著火了（球帶火光）、
 //   externalFire 著火的火焰氣場由對戰模式自己畫（3 對 3）、side(by) 出手的是 'you'、'mate' 隊友或 'foe' 對手（訊息用）、
-//   pass(direction) 按了 F 要傳球（direction 是方向鍵的方向或 null；回傳 true 表示傳出去了）
+//   pass(direction) 按了 F 要傳球（direction 是方向鍵的方向或 null；回傳 true 表示傳出去了）、
+//   fullCourt 全場（5 對 5）：有兩個籃框，physics.aimAt 切換現在進攻哪一個；可以跑到另一個半場
 // onSound(name, ...args) 要播音效（名字見 sound.js）
 export function createPracticeControls({
   onCharge = () => {},
@@ -200,7 +206,7 @@ export function createPracticeControls({
   let stage = null
   let actor = null // 操控中的角色
   let character = null // actor.root
-  const physics = createBallPhysics(NIGHT_BASKET_Z)
+  const physics = createBallPhysics(NIGHT_BASKET_Z, rules.fullCourt ? FAR_BASKET_Z : null)
   const held = new Set()
   let clip = null
   let speed = 0
@@ -232,10 +238,11 @@ export function createPracticeControls({
   let act = null // { kind, time }
   let burst = 0 // 突破還剩幾秒
   let burstWait = 0 // 突破的冷卻還剩幾秒
+  let guardRun = false // 防守輔助是否正在遠距離跑步補位（遲滯切換，避免在門檻邊界來回跳）
   let stamina = 1
   let emote = null // 要做的情緒動作（進球後慶祝、被進球後沮喪）；投籃動作做完才開始
   let ballWasLow = false // 手上的球上一格是不是在地板附近（聽運球聲用）
-  let net = null // 籃網（court.js；每格把場上的球交給它算晃動）
+  let nets = [] // 籃網（court.js；每格把場上的球交給它算晃動；全場有兩個）
   const netBall = { p: null, v: null, radius: BALL_RADIUS }
   let fireGlow = null // 著火時球上的火光（飛行中的球）
   let fireAura = null // 著火時手上的球和腳邊的火光
@@ -269,9 +276,11 @@ export function createPracticeControls({
         updateDrive()
       } else startShot()
     } else if (event.code === 'KeyA' && hasBall) startBurst()
-    else if (event.code === 'KeyF' && hasBall && rules.pass?.(inputDirection())) {
-      hasBall = false
-      startAct('pass')
+    else if (event.code === 'KeyF') {
+      if (hasBall && rules.pass?.(inputDirection())) {
+        hasBall = false
+        startAct('pass')
+      } else if (!hasBall) rules.callForPass?.()
     } else if (event.code === 'KeyD' && !hasBall && rules.steal) {
       const face = rules.faceTarget?.()
       if (face) character.rotation.y = Math.atan2(face.x - character.position.x, face.z - character.position.z)
@@ -324,7 +333,7 @@ export function createPracticeControls({
     stage = gallery
     actor = stage.mainActor()
     character = actor.root
-    net = stage.scene.getObjectByName('Net')
+    nets = ['Net', 'Net2'].map((name) => stage.scene.getObjectByName(name)).filter(Boolean)
     releaseLocal = stage.sampleBall(CLIPS.shoot, SHOOT_RELEASE)
     for (const [name, drive] of Object.entries(DRIVES)) driveLocal[name] = stage.sampleBall(name, drive.release)
     const ball = actor.ball
@@ -377,6 +386,7 @@ export function createPracticeControls({
     speed = 0
     burst = 0
     burstWait = 0
+    guardRun = false
     emote = null
     freeBall.visible = false
     character.position.copy(position)
@@ -397,6 +407,7 @@ export function createPracticeControls({
     emote = null
     speed = 0
     burst = 0
+    guardRun = false
     hasBall = ball
     if (catchBall && ball) {
       mode = 'act'
@@ -458,19 +469,28 @@ export function createPracticeControls({
   function replayNet(dt) {
     if (!freeBall.visible || dt <= 0) {
       replayBall.seen = false
-      net.userData.step(Math.max(dt, 0), null)
+      for (const net of nets) net.userData.step(Math.max(dt, 0), null)
       return
     }
     if (replayBall.seen) replayBall.v.copy(freeBall.position).sub(replayBall.p).divideScalar(dt)
     else replayBall.v.set(0, 0, 0)
     replayBall.p.copy(freeBall.position)
     replayBall.seen = true
-    net.userData.step(dt, replayBall)
+    for (const net of nets) net.userData.step(dt, replayBall)
   }
 
   // 做一個情緒動作（Celebrate、Frustrated）：投籃、跳躍的動作做完才開始，做的時候不能操控，到下次 reset 為止
   function playEmote(name) {
     emote = name
+  }
+
+  // 不做（或停掉）情緒動作，馬上可以操控（全場進球後不等慶祝做完就要開始界外發球）
+  function endEmote() {
+    emote = null
+    if (mode !== 'emote') return
+    mode = 'free'
+    clip = null
+    setClip(standClip())
   }
 
   // 用掉體力（沒開體力限制就不扣）
@@ -482,10 +502,18 @@ export function createPracticeControls({
   const shotError = (from) => (rules.contest?.(from) ?? 1) * (tired() ? TIRED_ERROR : 1) * (rules.accuracy?.(me()) ?? 1)
   const me = () => actor.id ?? 'you'
 
-  // 玩家直接拿到球（抄到對手的球）
-  function giveBall() {
+  // 玩家直接拿到球（抄到對手的球、或只在操作自己時接到隊友傳球）
+  function giveBall({ catchBall = false } = {}) {
     takeBall()
     hasBall = true
+    if (catchBall) {
+      speed = 0
+      burst = 0
+      mode = 'act'
+      act = { kind: 'catch', time: ACTS.catch.from, checked: true }
+      clip = ACTS.catch.clip
+      actor.play(ACTS.catch.clip, 0.08, 1, act.time)
+    }
   }
 
   // AI 出手（1 對 1 的對手、3 對 3 的其他人）：球交給這裡的物理和判定，結果的 by 是出手者的 id。scored：灌籃直接算進
@@ -611,6 +639,7 @@ export function createPracticeControls({
       guardAssist(spot, delta)
       return
     }
+    guardRun = false
     setClip(dir ? (hasBall ? CLIPS : NO_BALL).sprint : standClip())
     // 角色面向 +Z 時 rotation.y = 0，所以面向 (x, z) 的角度是 atan2(x, z)
     if (dir) turnTowards(Math.atan2(dir.x, dir.z), delta)
@@ -633,32 +662,51 @@ export function createPracticeControls({
     rules.collide?.(character.position)
   }
 
-  // 防守輔助：面向對手、滑步到 spot。DefenseSlide 是往角色左邊滑，往右就倒著播；前後的移動直接平移
+  // 防守輔助：離防守點還遠時先轉身跑過去補位，進到近距離才面向對手以滑步（左右）或碎步（前後）對位
   function guardAssist(spot, delta) {
     const p = character.position
-    const face = rules.faceTarget?.() ?? spot
-    turnTowards(Math.atan2(face.x - p.x, face.z - p.z), delta)
     const dx = spot.x - p.x
     const dz = spot.z - p.z
     const d = Math.hypot(dx, dz)
-    const v = Math.min(GUARD_ASSIST_SPEED, d / 0.12) // 快到位時慢下來，不會來回抖
+    guardRun = d > (guardRun ? GUARD_RECOVER_TO : GUARD_RECOVER_FROM)
+    if (guardRun) {
+      turnTowards(Math.atan2(dx, dz), delta)
+      const scale = GUARD_RUN_SCALE * (tired() ? TIRED_SPEED : 1)
+      setClip(NO_BALL.sprint)
+      actor.setTimeScale(scale)
+      const v = MOVE_SPEEDS[NO_BALL.sprint] * scale
+      speed = v
+      const a = character.rotation.y
+      moveBy(Math.sin(a) * v * delta, Math.cos(a) * v * delta)
+      rules.collide?.(p)
+      return
+    }
+    const face = rules.faceTarget?.() ?? spot
+    turnTowards(Math.atan2(face.x - p.x, face.z - p.z), delta)
+    const maxSlide = GUARD_ASSIST_SPEED * (tired() ? TIRED_SPEED : 1)
+    const v = Math.min(maxSlide, d / 0.15) // 快到位時慢下來，不會來回抖
     speed = 0
     if (d > 1e-4) moveBy((dx / d) * v * delta, (dz / d) * v * delta)
     rules.collide?.(p)
     const a = character.rotation.y
     const left = d > 1e-4 ? ((dx * Math.cos(a) - dz * Math.sin(a)) / d) * v : 0 // 往角色左邊（+X）的速度
-    if (Math.abs(left) > (clip === 'DefenseSlide' ? 0.15 : 0.4)) {
+    const forward = d > 1e-4 ? ((dx * Math.sin(a) + dz * Math.cos(a)) / d) * v : 0 // 往角色前方（+Z）的速度
+    if (Math.abs(left) > (clip === 'DefenseSlide' ? 0.15 : 0.35) && Math.abs(left) >= Math.abs(forward) * 0.6) {
       setClip('DefenseSlide')
       actor.setTimeScale(left / MOVE_SPEEDS.DefenseSlide)
+    } else if (Math.abs(forward) > (clip === 'Jog' ? 0.18 : 0.35)) {
+      setClip('Jog')
+      actor.setTimeScale(forward / MOVE_SPEEDS.Jog)
     } else setClip(DEFENSE_STAND)
   }
 
-  // 移動角色，並留在半場內
+  // 移動角色，並留在半場內（全場時是整個球場）
   function moveBy(dx, dz) {
     const p = character.position
     const slack = rules.bounds ? OUT_SLACK : -MARGIN // 有出界規則時可以踩出邊線、底線；中線那側一樣擋住
+    const far = rules.fullCourt ? FAR_BASELINE_Z + slack : BASELINE_Z + COURT.HALF_LENGTH - MARGIN
     p.x = THREE.MathUtils.clamp(p.x + dx, -COURT.HALF_WIDTH - slack, COURT.HALF_WIDTH + slack)
-    p.z = THREE.MathUtils.clamp(p.z + dz, BASELINE_Z - slack, BASELINE_Z + COURT.HALF_LENGTH - MARGIN)
+    p.z = THREE.MathUtils.clamp(p.z + dz, BASELINE_Z - slack, far)
   }
 
   // 角色面向籃框時，出手那一格球的世界座標
@@ -677,7 +725,7 @@ export function createPracticeControls({
   // 從 from 跳投、力道剛好時的出手速度：籃下打板，其他直接瞄籃框（投不到回傳 null）
   function aimVelocity(from) {
     const d = Math.hypot(physics.rim.x - from.x, physics.rim.z - from.z)
-    if (d < BANK_RANGE && from.z - physics.rim.z > BANK_MIN_FRONT) {
+    if (d < BANK_RANGE && (from.z - physics.rim.z) * physics.dir() > BANK_MIN_FRONT) {
       const bank = physics.bankShotVelocity(from)
       if (bank) return bank
     }
@@ -941,14 +989,15 @@ export function createPracticeControls({
   // 有出界規則時：球心過了邊線或底線就算出界（通知一次），滾到圍欄前才彈回來
   function keepInCourt(b) {
     const wall = rules.bounds ? -OUT_BALL_WALL : MARGIN
-    if (rules.bounds && !shot.out && (Math.abs(b.p.x) > COURT.HALF_WIDTH || b.p.z < BASELINE_Z)) {
+    const pastFar = rules.fullCourt && b.p.z > FAR_BASELINE_Z
+    if (rules.bounds && !shot.out && (Math.abs(b.p.x) > COURT.HALF_WIDTH || b.p.z < BASELINE_Z || pastFar)) {
       shot.out = true
-      rules.onBallOut?.(shot.by)
+      rules.onBallOut?.(shot.by, b.p.clone())
       if (!shot?.ball) return // 出界後球被收走了
     }
     for (const [axis, lo, hi] of [
       ['x', -COURT.HALF_WIDTH + wall, COURT.HALF_WIDTH - wall],
-      ['z', BASELINE_Z + wall, BASELINE_Z + COURT.HALF_LENGTH - MARGIN],
+      ['z', BASELINE_Z + wall, rules.fullCourt ? FAR_BASELINE_Z - wall : BASELINE_Z + COURT.HALF_LENGTH - MARGIN],
     ]) {
       if (b.p[axis] < lo || b.p[axis] > hi) {
         b.p[axis] = THREE.MathUtils.clamp(b.p[axis], lo, hi)
@@ -1002,7 +1051,7 @@ export function createPracticeControls({
 
     const fixed = rules.fixedCamera
     if (fixed) {
-      const yaw = baseFixedYaw + currentYawOffset
+      const yaw = (fixed.yaw ?? baseFixedYaw) + currentYawOffset // 全場的鏡頭方向會變（fixed.yaw，team.js 的 panCamera）
       cameraYaw = wrapAngle(yaw)
       const dist = fixedRadius * currentZoom
       const horiz = dist * Math.cos(currentPitch)
@@ -1069,7 +1118,7 @@ export function createPracticeControls({
       netBall.p = shot.ball.p
       netBall.v = shot.ball.v
     }
-    net.userData.step(delta, shot?.ball ? netBall : null)
+    for (const net of nets) net.userData.step(delta, shot?.ball ? netBall : null)
     clockTime += delta
     fireAura?.(Boolean(rules.onFire?.(me())), clockTime)
     impacts?.update(delta, stage.camera)
@@ -1097,6 +1146,7 @@ export function createPracticeControls({
     busy: () => mode !== 'free',
     actor: () => actor,
     playEmote,
+    endEmote,
     snapshot,
     restore,
     replayNet,
@@ -1111,7 +1161,7 @@ export function createPracticeControls({
     drivePlan,
     releaseLocals: () => ({ jump: releaseLocal, ...driveLocal }),
     // 玩家的狀態：shooting 是投籃動作的種類（jump、Layup、Dunk；沒在投是 null）、jumping 是沒持球時正在跳（從按下到落地）、
-    // ball 是離手後場上的球（position、velocity、judged 判定過了沒、by 誰投的；沒有是 null）
+    // ball 是離手後場上的球（position、velocity、judged 判定過了沒、touchedRim 碰過籃框了沒、by 誰投的；沒有是 null）
     state: () => ({
       id: me(),
       position: character.position,
@@ -1122,7 +1172,7 @@ export function createPracticeControls({
       hasBall,
       shooting: mode === 'shoot' ? shot.kind : null,
       jumping: isAirborneBlock(),
-      ball: shot?.ball ? { position: shot.ball.p, velocity: shot.ball.v, judged: shot.judged, scored: shot.ball.scored, by: shot.by } : null,
+      ball: shot?.ball ? { position: shot.ball.p, velocity: shot.ball.v, judged: shot.judged, scored: shot.ball.scored, touchedRim: shot.ball.touchedRim, by: shot.by } : null,
     }),
   }
 }
