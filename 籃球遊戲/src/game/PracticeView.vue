@@ -93,8 +93,10 @@ let tape = []
 let gameTime = 0
 let replay = null // { t 播到的遊戲時間, i 目前在 tape 的第幾格 }
 const replaying = ref(false)
-// 計分板最下面那行：要清球時提醒，不然顯示賽末點或獲勝分數
+// 計分板最下面那行：要清球時提醒，不然顯示賽末點或獲勝分數（5 對 5 是第幾節，罰球時是第幾球）
 const boardNote = computed(() => {
+  const ft = match.value.ft
+  if (full && ft) return `罰球 ${Math.min(ft.done + 1, ft.total)}/${ft.total}`
   if (full) return match.value.quarter > format.quarters ? '延長賽' : `第 ${match.value.quarter ?? 1} 節`
   if (match.value.clear) return match.value.offense === 'you' ? '帶出三分線！' : '對手清球中'
   return gamePoint.value ? 'GAME POINT' : `先得 ${WIN_SCORE} 分`
@@ -362,11 +364,15 @@ onBeforeUnmount(() => {
   <div ref="stage" class="stage"></div>
   <p v-if="status" class="status">{{ status }}</p>
 
-  <!-- 對戰的計分板：仿室內 LED 計分板（隊名、分數、球權箭頭、時間、進攻時間；5 對 5 最下面那行是第幾節）；犯規、暫停還沒做 -->
+  <!-- 對戰的計分板：仿室內 LED 計分板（隊名、分數、球權箭頭、時間、進攻時間；5 對 5 最下面那行是第幾節，
+       分數下面是這節的團隊犯規，滿了〔再犯就罰球〕變紅）；暫停還沒做 -->
   <div v-if="duel" class="board" :class="{ point: gamePoint }" aria-hidden="true">
     <div class="side">
       <span class="name" :class="{ fire: match.fire.you }">{{ NAMES[0] }}</span>
       <span class="led score" data-ghost="88">{{ match.you }}</span>
+      <span v-if="full" class="fouls" :class="{ bonus: (match.fouls?.you ?? 0) >= format.foulBonus }">
+        犯規 <b class="led" data-ghost="8">{{ match.fouls?.you ?? 0 }}</b>
+      </span>
     </div>
     <div class="middle">
       <span class="arrow" :class="match.offense">
@@ -379,6 +385,9 @@ onBeforeUnmount(() => {
     <div class="side">
       <span class="name" :class="{ fire: match.fire.foe }">{{ NAMES[1] }}</span>
       <span class="led score" data-ghost="88">{{ match.foe }}</span>
+      <span v-if="full" class="fouls" :class="{ bonus: (match.fouls?.foe ?? 0) >= format.foulBonus }">
+        犯規 <b class="led" data-ghost="8">{{ match.fouls?.foe ?? 0 }}</b>
+      </span>
     </div>
   </div>
   <div v-else class="stats">
@@ -622,6 +631,31 @@ onBeforeUnmount(() => {
 .board .goal {
   color: #b9b4a8;
   font: 11px sans-serif;
+}
+
+/* 團隊犯規（5 對 5）：琥珀色，滿了（再犯就罰球）變紅 */
+.board .fouls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: #b9b4a8;
+  font: 11px sans-serif;
+}
+
+.board .fouls .led {
+  padding: 1px 5px;
+  color: #ffb62e;
+  font-size: 16px;
+  text-shadow: 0 0 6px rgba(255, 170, 40, 0.85);
+}
+
+.board .fouls .led::before {
+  right: 5px;
+}
+
+.board .fouls.bonus .led {
+  color: #ff3b30;
+  text-shadow: 0 0 6px rgba(255, 59, 48, 0.9);
 }
 
 /* 進攻時間：琥珀色，剩 3 秒變紅 */

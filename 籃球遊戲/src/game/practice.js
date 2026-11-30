@@ -115,6 +115,15 @@ export const JUMP_START = 6 / 24
 const HANG_FROM = 16 / 24
 const HANG_SCALE = 0.2
 const CATCH_UP = 0.1
+// 定點投籃（罰球用的 SetShot，雙腳不跳）：一按空白鍵就從第 0 格開始播，第 10 格起還按著的話放慢，第 14 格出手（CLAUDE.md），
+// 其他和跳投一樣（按住蓄力、放開出手）
+export const SET_RELEASE = 14 / 24
+export const SET_LENGTH = 30 / 24
+// 投籃動作：clip、start 從第幾秒開始播、hang 還按著時從第幾秒開始放慢、release 出手、length 動作長度
+const SHOTS = {
+  jump: { clip: CLIPS.shoot, start: JUMP_START, hang: HANG_FROM, release: SHOOT_RELEASE, length: SHOOT_LENGTH },
+  set: { clip: 'SetShot', start: 0, hang: 10 / 24, release: SET_RELEASE, length: SET_LENGTH },
+}
 const MOVING_SPEED = 0.4 // 按空白鍵時速度超過這個值就算移動中投籃
 const STOP_EASE = 0.08 // 起跳前、落地後減速的時間常數（秒）
 // 上籃、灌籃（CLAUDE.md 動作規格）：從 Sprint 接起，第 11 格前以 Sprint 速度推動（腳在地上），
@@ -194,6 +203,8 @@ export const shotSideError = (grade) => THREE.MathUtils.degToRad(gauss() * SHOT_
 //   stamina 有沒有體力限制、accuracy(by) 出手誤差的倍數（著火時小於 1）、onFire(by) 這個人是不是著火了（球帶火光）、
 //   externalFire 著火的火焰氣場由對戰模式自己畫（3 對 3）、side(by) 出手的是 'you'、'mate' 隊友或 'foe' 對手（訊息用）、
 //   pass(direction) 按了 F 要傳球（direction 是方向鍵的方向或 null；回傳 true 表示傳出去了）、
+//   onRelease({ kind, spot, from }) 玩家出手的那一刻（跳投、上籃、灌籃；罰球不算。5 對 5 判投籃犯規用）、
+//   canBlock() 對手剛出手的球現在能不能空中補蓋（被吹投籃犯規的那一球不行）、
 //   fullCourt 全場（5 對 5）：有兩個籃框，physics.aimAt 切換現在進攻哪一個；可以跑到另一個半場
 // onSound(name, ...args) 要播音效（名字見 sound.js）
 export function createPracticeControls({
@@ -255,6 +266,7 @@ export function createPracticeControls({
   let power = 0
   let shotTime = 0
   let releaseLocal = null // Shoot 出手那一格球在角色座標的位置
+  let setLocal = null // SetShot（罰球）出手那一格球在角色座標的位置
   const driveLocal = {} // 上籃、灌籃出手那一格球在角色座標的位置
   let shot = null // { kind: 'jump' | 'Layup' | 'Dunk', ball, from, judged, judgedAt, ... }；球撿回來之前都留著
   let hasBall = true // 動作做完後球還在場上滾的話是 false，要走過去撿
@@ -267,6 +279,10 @@ export function createPracticeControls({
     event.preventDefault()
     if (event.repeat) return
     held.add(event.code)
+    if (mode === 'ft') {
+      if (event.code === 'Space' && hasBall) startShot('set') // 罰球：只能按空白鍵出手
+      return
+    }
     if (mode !== 'free') return
     if (event.code === 'Space') {
       if (!hasBall) startAct(shot?.ball ? 'jump' : 'block')
@@ -335,6 +351,7 @@ export function createPracticeControls({
     character = actor.root
     nets = ['Net', 'Net2'].map((name) => stage.scene.getObjectByName(name)).filter(Boolean)
     releaseLocal = stage.sampleBall(CLIPS.shoot, SHOOT_RELEASE)
+    setLocal = stage.sampleBall(SHOTS.set.clip, SET_RELEASE)
     for (const [name, drive] of Object.entries(DRIVES)) driveLocal[name] = stage.sampleBall(name, drive.release)
     const ball = actor.ball
     freeBall = ball.clone()
@@ -482,6 +499,23 @@ export function createPracticeControls({
   // 做一個情緒動作（Celebrate、Frustrated）：投籃、跳躍的動作做完才開始，做的時候不能操控，到下次 reset 為止
   function playEmote(name) {
     emote = name
+  }
+
+  // 罰球（5 對 5）：站上罰球線、拿好球、面向籃框，只能按空白鍵出手（定點投籃）；出手後恢復一般操控
+  function freeThrow(position) {
+    if (shot?.holding) onCharge(null)
+    freeBall.visible = false
+    shot = null
+    mode = 'ft'
+    act = null
+    emote = null
+    hasBall = true
+    speed = 0
+    burst = 0
+    character.position.copy(position)
+    character.rotation.y = facingRim()
+    clip = null
+    setClip('TripleThreat', PICKUP_FADE)
   }
 
   // 不做（或停掉）情緒動作，馬上可以操控（全場進球後不等慶祝做完就要開始界外發球）
@@ -709,9 +743,9 @@ export function createPracticeControls({
     p.z = THREE.MathUtils.clamp(p.z + dz, BASELINE_Z - slack, far)
   }
 
-  // 角色面向籃框時，出手那一格球的世界座標
-  function releasePoint() {
-    const local = releaseLocal.clone().applyAxisAngle(THREE.Object3D.DEFAULT_UP, facingRim())
+  // 角色面向籃框時，出手那一格球的世界座標（kind：jump 跳投、set 定點投籃）
+  function releasePoint(kind = 'jump') {
+    const local = (kind === 'set' ? setLocal : releaseLocal).clone().applyAxisAngle(THREE.Object3D.DEFAULT_UP, facingRim())
     return local.add(character.position)
   }
 
@@ -735,23 +769,23 @@ export function createPracticeControls({
   }
 
   function idealPower() {
-    const from = releasePoint()
+    const from = releasePoint(shot?.kind)
     const v = physics.idealSpeed(from, shotAngle(from))
     return v === null ? null : speedToPower(v)
   }
 
-  // 按下空白鍵：轉向籃框、馬上起跳，按住時力道從 0 往上加。移動中的話起跳後帶著一部分速度往前飄
-  function startShot() {
+  // 按下空白鍵：轉向籃框、馬上起跳，按住時力道從 0 往上加。移動中的話起跳後帶著一部分速度往前飄。kind 是 set 時是定點投籃（罰球）
+  function startShot(kind = 'jump') {
     const heading = character.rotation.y
-    const drift = speed > MOVING_SPEED ? Math.min(speed * JUMP_DRIFT, JUMP_DRIFT_MAX) : 0
+    const drift = kind === 'jump' && speed > MOVING_SPEED ? Math.min(speed * JUMP_DRIFT, JUMP_DRIFT_MAX) : 0
     mode = 'shoot'
     spend('shot')
-    shotTime = JUMP_START
+    shotTime = SHOTS[kind].start
     chargeTime = 0
     power = 0
     character.rotation.y = facingRim()
     shot = {
-      kind: 'jump',
+      kind,
       by: me(),
       spot: character.position.clone(),
       holding: true,
@@ -766,17 +800,18 @@ export function createPracticeControls({
       judgedAt: 0,
     }
     speed = 0
-    setClip(CLIPS.shoot, SHOOT_FADE, shotTime)
+    setClip(SHOTS[kind].clip, SHOOT_FADE, shotTime)
     onCharge(chargeInfo())
   }
 
   // 按住中：力道上升；快到最高點時動作放慢（在空中多停一下），到出手那一格還按著就自動出手（太晚）
   function updateHold(delta) {
+    const spec = SHOTS[shot.kind]
     chargeTime += delta
     power = Math.min(1, chargeTime / CHARGE_SECONDS)
     onCharge(chargeInfo())
-    if (shotTime >= SHOOT_RELEASE) letGo(true)
-    else actor.setTimeScale(shotTime >= HANG_FROM ? HANG_SCALE : 1)
+    if (shotTime >= spec.release) letGo(true)
+    else actor.setTimeScale(shotTime >= spec.hang ? HANG_SCALE : 1)
   }
 
   // 放開空白鍵（late：按太久自動出手）：這時的力道決定 perfect／good／miss；還沒到出手那一格的話動作快轉過去
@@ -789,7 +824,7 @@ export function createPracticeControls({
     shot.side = shotSideError(grade)
     onCharge(null)
     onShot(late ? 'late' : grade)
-    const rest = SHOOT_RELEASE - shotTime
+    const rest = SHOTS[shot.kind].release - shotTime
     actor.setTimeScale(rest > 0 ? Math.max(1, rest / CATCH_UP) : 1)
   }
 
@@ -882,15 +917,17 @@ export function createPracticeControls({
     }
     launchBall(from, v)
     if (shot.kind === 'Dunk') shot.ball.scored = true
+    rules.onRelease?.({ kind: shot.kind, spot: shot.spot, from })
   }
 
   function release() {
-    const from = releasePoint()
+    const from = releasePoint(shot.kind)
     const contest = shotError(from)
     const v = aimVelocity(from) ?? physics.launchVelocity(from, shotAngle(from), SHOT_SPEED_MAX)
     v.multiplyScalar(1 + (shot.ratio - 1) * contest)
     v.applyAxisAngle(THREE.Object3D.DEFAULT_UP, shot.side * contest)
     launchBall(from, v)
+    if (shot.kind === 'jump') rules.onRelease?.({ kind: shot.kind, spot: shot.spot, from })
   }
 
   // 球離手：換成場上的球交給物理計算
@@ -913,7 +950,8 @@ export function createPracticeControls({
     if (b.scored) onSound(shot.kind === 'Dunk' ? 'dunk' : 'swish')
     const side = rules.side?.(shot.by) ?? (shot.by === me() ? 'you' : 'foe')
     let message
-    if (side === 'foe') message = b.scored ? '對手進球' : '對手沒進'
+    if (shot.kind === 'set') message = { you: b.scored ? '罰球進了！' : '罰球沒進', mate: b.scored ? '隊友罰進！' : '隊友罰球沒進', foe: b.scored ? '對手罰進' : '對手罰球沒進' }[side]
+    else if (side === 'foe') message = b.scored ? '對手進球' : '對手沒進'
     else if (side === 'mate') message = b.scored ? '隊友進球！' : '隊友沒進'
     else if (shot.kind === 'Dunk') message = '灌籃！'
     else if (shot.kind === 'Layup') message = b.scored ? '上籃進球！' : '上籃沒進'
@@ -931,13 +969,13 @@ export function createPracticeControls({
       shotTime = actor.actionTime() // 跳投的動作會放慢或快轉，直接看動作播到哪
       if (shot.holding) updateHold(delta)
       shotMove(delta)
-      if (!shot.holding && !shot.ball && !shot.taken && shotTime >= SHOOT_RELEASE) {
+      if (!shot.holding && !shot.ball && !shot.taken && shotTime >= SHOTS[shot.kind].release) {
         release()
         actor.setTimeScale(1)
       }
     }
     // 動作做完就可以動了，空手去撿球
-    if (shotTime >= (drive ? drive.length : SHOOT_LENGTH) - 1e-3) {
+    if (shotTime >= (drive ? drive.length : SHOTS[shot.kind].length) - 1e-3) {
       mode = 'free'
       hasBall = false
       if (shot.taken) shot = null
@@ -951,7 +989,7 @@ export function createPracticeControls({
     keepInCourt(b)
     if (!shot?.ball) return
     // 空中補蓋：對方剛出手、球還在上升前段時，玩家剛好起跳在空中伸手也能把球狠狠拍飛
-    if (shot.by !== me() && !shot.blocked && !shot.judged && b.age < 0.28 && b.v.y > 0 && isAirborneBlock()) {
+    if (shot.by !== me() && !shot.blocked && !shot.judged && b.age < 0.28 && b.v.y > 0 && isAirborneBlock() && rules.canBlock?.() !== false) {
       const a = character.rotation.y
       const hx = character.position.x + Math.sin(a) * 0.35
       const hz = character.position.z + Math.cos(a) * 0.35
@@ -1103,7 +1141,7 @@ export function createPracticeControls({
     if (mode === 'emote') {
       // 情緒動作中不能操控
     } else if (mode === 'act') updateAct(delta)
-    else if (mode !== 'shoot') move(delta)
+    else if (mode !== 'shoot' && mode !== 'ft') move(delta) // 罰球時站著不動
     if (mode === 'drive') updateDrive()
     if (mode === 'shoot') updateShot(delta)
     if (shot?.ball) updateLooseBall(delta)
@@ -1140,6 +1178,7 @@ export function createPracticeControls({
     loseBall,
     giveBall,
     foeShot,
+    freeThrow,
     bind,
     impact: (kind, pos) => impacts?.trigger(kind, pos),
     // 正在做不能被打斷的動作（投籃、跳、抄球、傳球、情緒動作），這時不要換操控的角色
@@ -1159,7 +1198,7 @@ export function createPracticeControls({
     rim: physics.rim,
     shotAngle,
     drivePlan,
-    releaseLocals: () => ({ jump: releaseLocal, ...driveLocal }),
+    releaseLocals: () => ({ jump: releaseLocal, set: setLocal, ...driveLocal }),
     // 玩家的狀態：shooting 是投籃動作的種類（jump、Layup、Dunk；沒在投是 null）、jumping 是沒持球時正在跳（從按下到落地）、
     // ball 是離手後場上的球（position、velocity、judged 判定過了沒、touchedRim 碰過籃框了沒、by 誰投的；沒有是 null）
     state: () => ({
