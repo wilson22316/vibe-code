@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { createGallery } from '../gallery/scene.js'
 import { createHighlightReel } from './highlightReel.js'
 import { DEFAULT_COLORS, KITS, loadColors, saveColors } from './teamColors.js'
-import { loadRecords } from '../game/records.js'
+import { loadDrillBest, loadRecords } from '../game/records.js'
 
 // 主畫面背景：夜晚球場的精華片段（見 highlightReel.js），鏡頭由導播控制；畫面中心往右移，左邊留給選單
 const BACKDROP = { setting: 'night-court', clip: 'Crossover', viewShift: 0.16 }
@@ -18,7 +18,7 @@ const emit = defineEmits(['start'])
 // 選單項目：to 是要切到的畫面；play 是要開始的遊戲畫面；soon 表示還沒做好（顯示「即將推出」、不能點）
 const MAIN_ITEMS = [
   { label: '開始遊戲', to: 'modes' },
-  { label: '練習模式', play: 'practice' },
+  { label: '練習模式', to: 'drills' },
   { label: '教學模式', to: 'lessons' },
   { label: '隊伍配色', to: 'colors' },
   { label: '操作說明', to: 'controls' },
@@ -27,6 +27,14 @@ const MAIN_ITEMS = [
 const best = loadRecords('duel').best
 const teamBest = loadRecords('team').best
 const fullBest = loadRecords('full').best
+// 練習模式的項目（見 game/drills.js）；有最佳紀錄的話一起顯示
+const spotBest = loadDrillBest('spot')
+const layupBest = loadDrillBest('layup')
+const DRILLS = [
+  { label: '自由投籃', note: '自由移動、投籃，自己撿球', play: 'practice' },
+  { label: '定點投籃', note: spotBest ? `5 點各 5 球・60 秒・最佳 ${spotBest} 分` : '5 點各 5 球・60 秒', play: 'spotShooting' },
+  { label: '上籃練習', note: layupBest ? `左右輪流上籃・60 秒・最佳 ${layupBest} 球` : '左右輪流上籃・60 秒', play: 'layupDrill' },
+]
 // 教學模式的兩課（見 game/tutorial.js）
 const LESSONS = [
   { label: '基本操作', note: '移動、突破、投籃、上籃、灌籃', play: 'tutorial' },
@@ -54,7 +62,7 @@ const KEYS = [
 
 const stage = ref(null)
 const status = ref('載入中…')
-const screen = ref('main') // main | modes | lessons | colors | controls
+const screen = ref('main') // main | modes | drills | lessons | colors | controls
 const colors = ref(loadColors())
 let backdrop = null
 
@@ -190,6 +198,17 @@ onBeforeUnmount(() => {
           {{ mode.label }}
           <small>{{ mode.note }}</small>
           <span v-if="mode.soon" class="soon">即將推出</span>
+        </button>
+      </div>
+      <button type="button" class="back" @click="back">返回</button>
+    </section>
+
+    <section v-else-if="screen === 'drills'" class="panel">
+      <h2>練習模式</h2>
+      <div class="items">
+        <button v-for="item in DRILLS" :key="item.label" type="button" class="item" @click="open(item)">
+          {{ item.label }}
+          <small>{{ item.note }}</small>
         </button>
       </div>
       <button type="button" class="back" @click="back">返回</button>
