@@ -12,14 +12,15 @@ import { play as playSound, unlock as unlockSound } from './sound.js'
 // 練習模式：夜晚半場，操控和 1 對 1 相同（見 practice.js），鏡頭、體力也一樣（PRACTICE_RULES），只是沒有對手、不計分。Esc 暫停。
 // mode 是 'duel' 時是 1 對 1：操控相同，場上多一個 AI 對手，輪流進攻、計分（見 duel.js）。
 // 'team' 是半場 3 對 3、'full' 是全場 5 對 5（都在 team.js，賽制見它的 FORMATS）。
-// 'tutorial' 是教學模式：練習模式加上一步一步的說明卡（見 tutorial.js）。
+// 'tutorial'、'teamTutorial' 是教學模式的基本操作、團隊攻防兩課：一步一步的說明卡（見 tutorial.js）；團隊攻防用 team.js 的 2 對 2。
 const props = defineProps({ mode: { type: String, default: 'practice' } })
-const emit = defineEmits(['exit'])
+const emit = defineEmits(['exit', 'switch']) // switch：換到別的畫面（教學完成後去下一課）
+const lessonName = { tutorial: 'basic', teamTutorial: 'team' }[props.mode] ?? null // 教學的哪一課
 
 const stage = ref(null)
 const status = ref('載入中…')
 const paused = ref(false)
-const showHint = ref(props.mode !== 'tutorial') // 左上角的操作說明，按 R 切換（教學模式的說明卡已有要按的鍵，預設不顯示）
+const showHint = ref(!lessonName) // 左上角的操作說明，按 R 切換（教學模式的說明卡已有要按的鍵，預設不顯示）
 const charge = ref(null) // 蓄力中：{ power, ideal, perfect, good }（0～1）
 const stats = ref({ shots: 0, makes: 0 })
 const toast = ref(null) // { message, made }
@@ -70,8 +71,8 @@ function moment(kind) {
 // 1 對 1：分數、球權、著火、難度、結果
 const match = ref({ you: 0, foe: 0, offense: 'you', fire: { you: false, foe: false } })
 const winner = ref(null) // 'you' 或 'foe'（結果畫面跳出來時才設）
-const level = ref(null) // 選好難度才開始；null 時顯示難度選單
-const versus = props.mode !== 'practice' && props.mode !== 'tutorial' // 對戰模式（1 對 1、3 對 3、5 對 5）
+const level = ref(lessonName === 'team' ? 'easy' : null) // 選好難度才開始；null 時顯示難度選單（教學固定簡單）
+const versus = props.mode !== 'practice' && lessonName !== 'basic' // 對戰模式（1 對 1、3 對 3、5 對 5）和團隊攻防教學
 const format = FORMATS[props.mode] ?? null // 3 對 3、5 對 5 的賽制
 const full = Boolean(format?.full) // 全場 5 對 5：計時制，沒有賽末點和絕殺重播
 const LOCK_KEY = 'basketball.team.lock'
@@ -114,7 +115,9 @@ function gradeGame(won, stats, margin) {
 }
 
 // 1 對 1 用 duel.js、3 對 3 和 5 對 5 用 team.js，兩個的介面相同（下面都叫 duel）
-const createMatch = format ? (options) => createTeamMatch({ ...options, format, playerLock: playerLock.value }) : createDuel
+const createMatch = format
+  ? (options) => createTeamMatch({ ...options, format, playerLock: lessonName ? true : playerLock.value }) // 教學只操作自己
+  : createDuel
 const duel = versus
   ? createMatch({
         onSound: playSound,
@@ -124,6 +127,7 @@ const duel = versus
           if (gamePoint.value && !wasPoint) showBanner('GAME POINT', 'point')
         },
         onMessage: (message) => showToast(message, false),
+        onLesson: (kind) => tutorial?.event(kind),
         onMoment(kind) {
           if (kind === 'block') {
             moment('block')
@@ -153,15 +157,19 @@ const PRACTICE_RULES = { fixedCamera: FIXED_CAMERA, stamina: true }
 
 // 教學模式：lesson 是說明卡要顯示的內容（見 tutorial.js 的 onChange）
 const lesson = ref(null)
-const tutorial = props.mode === 'tutorial' ? createTutorial({ baseRules: PRACTICE_RULES, onChange: (v) => (lesson.value = v) }) : null
+const tutorial = lessonName
+  ? createTutorial({ lesson: lessonName, match: duel, baseRules: duel?.rules ?? PRACTICE_RULES, onChange: (v) => (lesson.value = v) })
+  : null
+if (lessonName === 'team') duel.setLevel('easy')
 
 function restartTutorial() {
-  controls.reset()
+  if (duel) duel.restart()
+  else controls.reset()
   tutorial.restart()
 }
 
 const controls = createPracticeControls({
-  rules: duel?.rules ?? tutorial?.rules ?? PRACTICE_RULES,
+  rules: tutorial?.rules ?? duel?.rules ?? PRACTICE_RULES,
   onSound: playSound,
   onCharge(value) {
     charge.value = value
@@ -355,8 +363,8 @@ onMounted(() => {
     () => {
       status.value = ''
       controls.start(court)
-      tutorial?.start(court)
       duel?.start(court, controls, foeColors(), loadColors())
+      tutorial?.start(court)
     },
     (err) => {
       status.value = `模型載入失敗：${err.message ?? err}`
@@ -382,7 +390,7 @@ onBeforeUnmount(() => {
 
   <!-- 對戰的計分板：仿室內 LED 計分板（隊名、分數、球權箭頭、時間、進攻時間；5 對 5 最下面那行是第幾節，
        分數下面是這節的團隊犯規，滿了〔再犯就罰球〕變紅）；暫停還沒做 -->
-  <div v-if="duel" class="board" :class="{ point: gamePoint }" aria-hidden="true">
+  <div v-if="duel && !lessonName" class="board" :class="{ point: gamePoint }" aria-hidden="true">
     <div class="side">
       <span class="name" :class="{ fire: match.fire.you }">{{ NAMES[0] }}</span>
       <span class="led score" data-ghost="88">{{ match.you }}</span>
@@ -470,7 +478,7 @@ onBeforeUnmount(() => {
       <button v-for="(spec, name) in LEVELS" :key="name" type="button" class="item" @click="startGame(name)">
         {{ spec.label }}<small v-if="name === records.level">上次選的</small>
       </button>
-      <div v-if="format" class="item switcher">
+      <div v-if="format && !lessonName" class="item switcher">
         <span>操控模式</span>
         <div class="switch-ctrl">
           <button type="button" class="arrow-btn" aria-label="上一個操控模式" @click="togglePlayerLock">
@@ -522,7 +530,11 @@ onBeforeUnmount(() => {
   <div v-else-if="lesson?.finished" class="pause">
     <section class="panel">
       <h2>教學完成！</h2>
-      <p class="summary">{{ lesson.total }} 個步驟都完成了，可以到「開始遊戲」挑戰 1 對 1。</p>
+      <p class="summary">
+        {{ lesson.total }} 個步驟都完成了，<template v-if="lesson.lesson === 'basic'">下一課教傳球和防守。</template
+        ><template v-else>可以到「開始遊戲」挑戰 3 對 3 了。</template>
+      </p>
+      <button v-if="lesson.lesson === 'basic'" type="button" class="item" @click="emit('switch', 'teamTutorial')">下一課：團隊攻防</button>
       <button type="button" class="item" @click="tutorial.dismiss()">繼續自由練習</button>
       <button type="button" class="item" @click="restartTutorial">重新開始教學</button>
       <button type="button" class="item" @click="emit('exit')">回主畫面</button>
@@ -531,8 +543,8 @@ onBeforeUnmount(() => {
   <div v-else-if="paused" class="pause">
     <section class="panel">
       <h2>暫停</h2>
-      <button type="button" class="item" @click="setPaused(false)">{{ duel ? '繼續比賽' : '繼續練習' }}</button>
-      <div v-if="format" class="item switcher">
+      <button type="button" class="item" @click="setPaused(false)">{{ duel && !lessonName ? '繼續比賽' : '繼續練習' }}</button>
+      <div v-if="format && !lessonName" class="item switcher">
         <span>操控模式</span>
         <div class="switch-ctrl">
           <button type="button" class="arrow-btn" aria-label="上一個操控模式" @click="togglePlayerLock">

@@ -10,6 +10,8 @@
 // 進球、出界、進攻超時後由拿到球權的那隊界外發球（出界的地方；進球後在被進球那隊的底線），
 // 每節開始在中線延長線的邊線外發球（見 startInbound、beginFull）；在後場拿到球要在 8 秒內過半場、過了就不能再回後場（8 秒違例、回場違例，見 checkBackcourt）；
 // 犯規有投籃犯規、打手犯規、進攻犯規，記團隊犯規、加罰，罰球由玩家或 AI 投（見「犯規與罰球」）。
+// 教學模式第二課（FORMATS.teamTutorial）也用這裡：2 對 2、沒有進攻時間、不會結束，對手不抄玩家的球、不抄玩家這隊的傳球；
+// 教學（tutorial.js）用 setCoach 指定誰進攻、AI 要不要出手，玩家做到了什麼用 onLesson 通知它（見「教學」）。
 // 下面所有「相對籃框」的位置都是相對現在進攻的那個籃框（rim，換球權時 physics.aimAt 會換），用 spotAt、polar 換算。
 import * as THREE from 'three'
 import { COURT } from './court.js'
@@ -37,6 +39,7 @@ import {
 // foulBonus 每節團隊犯規滿幾次後，再被打手犯規就罰 2 球、camera 鏡頭（和 1 對 1 一樣在球後方、朝現在進攻的籃框；球權換邊時轉過去，見 panCamera）
 export const FORMATS = {
   team: { size: 3 },
+  teamTutorial: { size: 2, lesson: true },
   full: {
     size: 5,
     full: true,
@@ -163,6 +166,8 @@ const FIRE_STREAK = 3 // 同一個人連進幾球（中間對手沒得分）就�
 const FIRE_ERROR = 0.6
 const FIRE_ZONE = 1.6
 const NEXT_DELAY = 1.8
+const COACH_SERVE = 1 // 教學換步驟時要換球權的話，隔幾秒重新開球
+const COACH_LOOSE = 4 // 教學的搶籃板：球判定完這麼久還沒人撿，就重新開球再投一次
 const SCORE_DELAY = 2.8
 // =========================
 
@@ -196,6 +201,7 @@ export function createTeamMatch({
   onMoment = () => {},
   onSound = () => {},
   onEnd = () => {},
+  onLesson = () => {},
   format: F = FORMATS.team,
   playerLock: initialLock = true,
 } = {}) {
@@ -234,6 +240,9 @@ export function createTeamMatch({
   let nextClock = null // 死球後同一隊繼續界外發球時的進攻時間（被打手犯規、還沒加罰）
   let ft = null // 罰球中：{ shooter, total 共幾球, done 罰完幾球, wait 下一球還要等幾秒, armed 玩家拿好球了沒, act AI 的出手動作 { time, released } }
   let laterMessage = null // 下一格才顯示的訊息（在 result 裡發的訊息會被投籃結果蓋掉）
+  // 教學（只有 F.lesson）：{ offense 這一步由哪隊進攻, hold { you, foe } 這隊的 AI 持球時只運球換位置（不出手、不傳）,
+  //   shoot 這隊的 AI 持球一進射程就跳投, miss 那一隊跳投的出手速度隨機多或少這個比例（打框彈出來）, leaveBall AI 不去搶籃板（留給玩家） }；null 是照常比賽
+  let coach = null
   let wait = 0
   let holder = null // 拿著球的人（玩家操控的人拿球時也是）
   let pass = null // 傳球：{ from, to, t, delay, duration, start, end, released, intercept }
@@ -514,7 +523,7 @@ export function createTeamMatch({
     ticked = 0
     missed = false
     looseFor = 0
-    if (Math.max(score.you, score.foe) >= WIN_SCORE - 1) onSound('alert') // 賽末點
+    if (!F.lesson && Math.max(score.you, score.foe) >= WIN_SCORE - 1) onSound('alert') // 賽末點
     const attackers = team(who)
     const defenders = team(other(who))
     const starts = [[0, 7.3], [-4.6, 5.1], [4.6, 5.1]]
@@ -755,11 +764,14 @@ export function createTeamMatch({
     }
     if (message) onMessage(message)
     report()
+    // 教學：這一步要另一隊進攻（例如抄到球、搶到籃板之後），重新開球
+    if (coach?.offense && a.team !== coach.offense) deadBall(coach.offense, null, NEXT_DELAY)
   }
 
   // spot：全場在哪裡界外發球（null 是每節開始的中線發球；半場不用）。
   // extra.freeThrows：死球後改成罰球 { shooter, count }；extra.clock：同一隊繼續發球時的進攻時間
   function deadBall(who, message, delay = NEXT_DELAY, spot = null, extra = {}) {
+    if (coach?.offense) who = coach.offense // 教學：重新開球一律給這一步要進攻的那隊
     phase = 'dead'
     next = who
     nextSpot = spot
@@ -1007,7 +1019,7 @@ export function createTeamMatch({
       .filter(({ d, along }) => along > 0.15 * length && along < length - 0.5 && Math.abs((d.pos.x - from.pos.x) * lz - (d.pos.z - from.pos.z) * lx) / length < INTERCEPT_RANGE)
       .sort((a, b) => a.along - b.along)
     // 對手抄玩家的傳球用難度的 intercept；玩家這隊抄對手的傳球用固定一半的機率
-    const chance = from.team === 'you' ? L.intercept : 0.5
+    const chance = from.team === 'you' ? (F.lesson ? 0 : L.intercept) : 0.5
     if (thieves.length && Math.random() < chance) pass.intercept = thieves[0].d
     const receiver = pass.intercept ?? pass.to
     pass.end = receiver.pos.clone().setY(1.15)
@@ -1044,6 +1056,7 @@ export function createTeamMatch({
     const arrivePos = passBall.position.clone()
     passBall.visible = false
     const thief = pass.intercept
+    const passer = pass.from
     pass = null
     if (phase === 'inbound') {
       // 界外發球進場了：比賽時間、進攻時間開始走
@@ -1051,6 +1064,7 @@ export function createTeamMatch({
       inbound = null
     }
     if (thief) {
+      if (isCtrl(thief)) onLesson('steal')
       stats[thief.team].steals++
       onSound('steal')
       controls.impact('steal', arrivePos)
@@ -1060,6 +1074,8 @@ export function createTeamMatch({
     }
     holder = receiver
     receiver.spot.copy(receiver.pos)
+    if (isCtrl(passer)) onLesson('pass')
+    else if (isCtrl(receiver)) onLesson('receive')
     onSound('catch')
     controls.impact('catch', arrivePos)
     if (receiver === ctrl || (!playerLock && receiver.team === 'you')) control(receiver, true, { catchBall: true })
@@ -1131,6 +1147,12 @@ export function createTeamMatch({
     const dRim = flat(rim, p)
     const dDef = Math.min(...defenders.map((d) => flat(d.pos, p)))
     const hurry = shotClock < 3
+    // 教學：只運球換位置，或一進射程就跳投
+    if (coach?.shoot === a.team && dRim < FOE_SHOT_RANGE) {
+      startShot(a, 'jump', SHOT_START, Math.atan2(rim.x - p.x, rim.z - p.z), 0)
+      return true
+    }
+    if (coach?.hold?.[a.team] || coach?.shoot === a.team) return reposition(a, p, dRim)
     if (dRim < 6 && dRim > 2.2 && laneClear(p, defenders, GUARD_LANE_HALF_WIDTH)) {
       let name = dDef > FOE_DUNK_CLEAR && Math.random() < 0.5 ? 'Dunk' : 'Layup'
       let plan = controls.drivePlan(name, p)
@@ -1164,7 +1186,11 @@ export function createTeamMatch({
         return true
       }
     }
-    // 換位置：往旁邊繞、慢慢往裡面靠
+    return reposition(a, p, dRim)
+  }
+
+  // 換位置：往旁邊繞、慢慢往裡面靠
+  function reposition(a, p, dRim) {
     const angle = polar(p)
     if (Math.abs(angle) > 1) a.side = angle > 0 ? -1 : 1
     else if (Math.random() < 0.35) a.side = -a.side
@@ -1222,6 +1248,7 @@ export function createTeamMatch({
       const away = Math.atan2(ctrl.pos.x - rim.x, ctrl.pos.z - rim.z) + (Math.random() - 0.5) * 0.8
       velocity = new THREE.Vector3(Math.sin(away) * 6.2, from.y > 2.2 ? -1.4 : 1.1, Math.cos(away) * 6.2)
       stats[ctrl.team].blocks++
+      onLesson('block')
       a.stun = 0.6
       controls.impact('block', from)
       onMessage('火鍋！')
@@ -1238,9 +1265,12 @@ export function createTeamMatch({
       velocity =
         (act.shot === 'Layup' ? physics.bankShotVelocity(from) : controls.aimVelocity(from)) ||
         physics.launchVelocity(from, angle, ideal)
-      const k = contest * rules.accuracy(a.id)
+      // 教學的搶籃板沒有隨機誤差（也不算干擾），球照 coach.miss 打框彈出來
+      const k = coach?.shoot === a.team ? 0 : contest * rules.accuracy(a.id)
       velocity.multiplyScalar(1 + gauss() * error.speed * k)
       velocity.applyAxisAngle(UP, THREE.MathUtils.degToRad(gauss() * error.side * k))
+      // 教學的搶籃板：故意投長或投短，打框彈出來
+      if (coach?.miss && coach.shoot === a.team && act.shot === 'jump') velocity.multiplyScalar(1 + (Math.random() < 0.5 ? -1 : 1) * coach.miss)
     }
     act.released = true
     a.actor.ball.visible = false
@@ -1295,6 +1325,7 @@ export function createTeamMatch({
   // 對手伸手抄玩家的球（先播 Steal 動作，第 7 格才判定是否抄到）
   function tryReach(a, delta, state) {
     a.stealWait -= delta
+    if (F.lesson) return false // 教學：對手不抄玩家的球
     if (!state.hasBall || state.shooting || state.bursting || a.stealWait > 0 || flat(a.pos, ctrl.pos) > FOE_STEAL_RANGE) return false
     a.stealWait = FOE_STEAL_EVERY
     face(a, ctrl.pos, 1)
@@ -1309,8 +1340,14 @@ export function createTeamMatch({
   function rebound(delta, state) {
     const ball = state.ball
     looseFor = ball.judged ? looseFor + delta : 0
+    // 教學：AI 不搶籃板（留給玩家），太久沒人撿就重新開球
+    if (coach?.leaveBall && looseFor > COACH_LOOSE) {
+      controls.takeBall()
+      deadBall(coach.offense ?? offense, null, 0)
+      return
+    }
     for (const t of ['you', 'foe']) {
-      const chaser = nearest(team(t).filter((a) => !isCtrl(a) && !a.act), ball.position)
+      const chaser = coach?.leaveBall ? null : nearest(team(t).filter((a) => !isCtrl(a) && !a.act), ball.position)
       for (const a of team(t)) {
         if (isCtrl(a) || a.act) continue
         if (a !== chaser) {
@@ -1408,6 +1445,7 @@ export function createTeamMatch({
 
     // 玩家操控的人撿到球、或在投籃
     if (state.hasBall && holder !== ctrl && !pass) {
+      if (missed) onLesson('rebound')
       if (missed) stats[ctrl.team].rebounds++
       missed = false
       if (offense !== ctrl.team) takeOver(ctrl, '搶到籃板！')
@@ -1435,7 +1473,7 @@ export function createTeamMatch({
     }
     if (holder === ctrl && !state.shooting && outside(ctrl.pos)) {
       onSound('whistle')
-      deadBall(other(ctrl.team), '踩出界了，換對手進攻', NEXT_DELAY, F.full ? throwInSpot(ctrl.pos) : null)
+      deadBall(other(ctrl.team), coach?.offense ? '踩出界了' : '踩出界了，換對手進攻', NEXT_DELAY, F.full ? throwInSpot(ctrl.pos) : null)
       return
     }
     if (F.full && checkBackcourt(delta)) return
@@ -1596,6 +1634,7 @@ export function createTeamMatch({
 
   // 進攻時間：進攻方拿著球（或傳球中）時倒數，剩 3 秒起每秒滴答，歸零換球權
   function runShotClock(delta, state) {
+    if (F.lesson) return // 教學沒有進攻時間
     const live = (holder && holder.team === offense && !(isCtrl(holder) && state.shooting) && holder.act?.kind !== 'shot') || pass
     if (!live) return
     shotClock -= delta
@@ -1650,7 +1689,7 @@ export function createTeamMatch({
         setClip(a, emote)
       }
     }
-    if (!F.full && score[t] >= WIN_SCORE) {
+    if (!F.full && !F.lesson && score[t] >= WIN_SCORE) {
       phase = 'over'
       holder = null
       onSound('buzzer')
@@ -1747,11 +1786,13 @@ export function createTeamMatch({
         return false
       }
       const pos = holder.pos.clone().setY(0.95)
+      onLesson('steal')
       stats[ctrl.team].steals++
       takeOver(ctrl, '抄截成功！')
       return { pos }
     },
     onBlock() {
+      onLesson('block')
       stats[ctrl.team].blocks++
       if (lastFoeShooter) lastFoeShooter.stun = 0.6
       onMessage('火鍋！')
@@ -1790,7 +1831,8 @@ export function createTeamMatch({
       onSound('whistle')
       controls.takeBall()
       const t = other(shooter?.team ?? offense)
-      deadBall(t, t === 'foe' ? '球出界，換對手進攻' : '球出界，換你進攻', NEXT_DELAY, F.full && at ? throwInSpot(at) : null)
+      const message = coach?.offense ? '球出界' : t === 'foe' ? '球出界，換對手進攻' : '球出界，換你進攻'
+      deadBall(t, message, NEXT_DELAY, F.full && at ? throwInSpot(at) : null)
     },
     stamina: true,
     fullCourt: Boolean(F.full),
@@ -1865,6 +1907,13 @@ export function createTeamMatch({
     restore,
     rules,
     shotClock: () => shotClock,
+    // 教學：換這一步的 AI 設定（見 coach）；要換進攻的隊就重新開球
+    setCoach(next) {
+      coach = next
+      if (coach?.offense && phase !== 'over' && (offense !== coach.offense || phase === 'dead')) deadBall(coach.offense, null, COACH_SERVE)
+    },
+    // 教學：對手持球的人在哪（跟防那一步量距離用；不是對手持球就是 null）
+    foeHolder: () => (holder && holder.team !== ctrl.team ? holder.pos : null),
     // 全場：這一節還剩幾秒
     gameClock: () => gameClock,
   }
