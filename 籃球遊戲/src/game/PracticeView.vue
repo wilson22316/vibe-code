@@ -5,19 +5,21 @@ import { KITS, loadColors } from '../menu/teamColors.js'
 import { FIXED_CAMERA, LEVELS, SHOT_CLOCK, WIN_SCORE, createDuel } from './duel.js'
 import { FORMATS, createTeamMatch } from './team.js'
 import { createPracticeControls } from './practice.js'
+import { createTutorial } from './tutorial.js'
 import { loadRecords, recordGame, saveLevel } from './records.js'
 import { play as playSound, unlock as unlockSound } from './sound.js'
 
 // 練習模式：夜晚半場，操控和 1 對 1 相同（見 practice.js），鏡頭、體力也一樣（PRACTICE_RULES），只是沒有對手、不計分。Esc 暫停。
 // mode 是 'duel' 時是 1 對 1：操控相同，場上多一個 AI 對手，輪流進攻、計分（見 duel.js）。
 // 'team' 是半場 3 對 3、'full' 是全場 5 對 5（都在 team.js，賽制見它的 FORMATS）。
+// 'tutorial' 是教學模式：練習模式加上一步一步的說明卡（見 tutorial.js）。
 const props = defineProps({ mode: { type: String, default: 'practice' } })
 const emit = defineEmits(['exit'])
 
 const stage = ref(null)
 const status = ref('載入中…')
 const paused = ref(false)
-const showHint = ref(true) // 左上角的操作說明，按 R 切換
+const showHint = ref(props.mode !== 'tutorial') // 左上角的操作說明，按 R 切換（教學模式的說明卡已有要按的鍵，預設不顯示）
 const charge = ref(null) // 蓄力中：{ power, ideal, perfect, good }（0～1）
 const stats = ref({ shots: 0, makes: 0 })
 const toast = ref(null) // { message, made }
@@ -69,7 +71,7 @@ function moment(kind) {
 const match = ref({ you: 0, foe: 0, offense: 'you', fire: { you: false, foe: false } })
 const winner = ref(null) // 'you' 或 'foe'（結果畫面跳出來時才設）
 const level = ref(null) // 選好難度才開始；null 時顯示難度選單
-const versus = props.mode !== 'practice' // 對戰模式（1 對 1、3 對 3、5 對 5）
+const versus = props.mode !== 'practice' && props.mode !== 'tutorial' // 對戰模式（1 對 1、3 對 3、5 對 5）
 const format = FORMATS[props.mode] ?? null // 3 對 3、5 對 5 的賽制
 const full = Boolean(format?.full) // 全場 5 對 5：計時制，沒有賽末點和絕殺重播
 const LOCK_KEY = 'basketball.team.lock'
@@ -149,13 +151,23 @@ const duel = versus
 // 練習模式沒有對手，但鏡頭、體力和 1 對 1 一樣（固定鏡頭、突破和跳會耗體力），手感才不會兩邊不同
 const PRACTICE_RULES = { fixedCamera: FIXED_CAMERA, stamina: true }
 
+// 教學模式：lesson 是說明卡要顯示的內容（見 tutorial.js 的 onChange）
+const lesson = ref(null)
+const tutorial = props.mode === 'tutorial' ? createTutorial({ baseRules: PRACTICE_RULES, onChange: (v) => (lesson.value = v) }) : null
+
+function restartTutorial() {
+  controls.reset()
+  tutorial.restart()
+}
+
 const controls = createPracticeControls({
-  rules: duel?.rules ?? PRACTICE_RULES,
+  rules: duel?.rules ?? tutorial?.rules ?? PRACTICE_RULES,
   onSound: playSound,
   onCharge(value) {
     charge.value = value
   },
   onShot(value) {
+    tutorial?.shot(value)
     grade.value = value
     clearTimeout(gradeTimer)
     gradeTimer = setTimeout(() => (grade.value = null), 1200)
@@ -165,6 +177,7 @@ const controls = createPracticeControls({
     stats.value = { shots, makes }
     const points = duel?.result(result)
     showToast(points ? `${message} +${points}` : message, made)
+    tutorial?.result(result)
     if (made && result.kind === 'Dunk' && !ended) moment('dunk')
   },
 })
@@ -275,7 +288,7 @@ function frame(delta) {
     if (!paused.value) runReplay(delta)
     return
   }
-  const waiting = paused.value || (duel && !level.value) // 暫停中，或還沒選難度
+  const waiting = paused.value || (duel && !level.value) || Boolean(lesson.value?.finished) // 暫停中、還沒選難度，或教學完成畫面
   let scale = 1
   if (hitStopLeft > 0 && !waiting) {
     hitStopLeft -= delta
@@ -298,6 +311,7 @@ function frame(delta) {
   const state = controls.state()
   if (Math.abs(state.stamina - stamina.value) > 0.01) stamina.value = state.stamina
   if (state.tired !== tired.value) tired.value = state.tired
+  tutorial?.update(step, state)
   if (!duel) return
   if (!winner.value) record(step)
   if (endWinner && !winner.value && slowLeft <= 0) {
@@ -324,7 +338,8 @@ function onKey(event) {
   if (event.code === 'KeyV' && !event.repeat && !status.value && !paused.value && !(duel && !level.value)) {
     showToast(`視角：${controls.nextView()}`, false)
   }
-  if (event.key === 'Escape') setPaused(!paused.value)
+  if (event.key === 'Escape' && !lesson.value?.finished) setPaused(!paused.value)
+  if (event.code === 'Enter' && tutorial && !paused.value) tutorial.skip() // 教學：跳過這一步
 }
 
 onMounted(() => {
@@ -340,6 +355,7 @@ onMounted(() => {
     () => {
       status.value = ''
       controls.start(court)
+      tutorial?.start(court)
       duel?.start(court, controls, foeColors(), loadColors())
     },
     (err) => {
@@ -397,6 +413,20 @@ onBeforeUnmount(() => {
   </div>
 
   <p v-if="toast" class="toast" :class="{ made: toast.made }">{{ toast.message }}</p>
+
+  <!-- 教學的說明卡：第幾步、標題、說明、要按的鍵、進度；做到了打勾，Enter 跳過這一步 -->
+  <section v-if="lesson && !lesson.finished && !status" class="lesson" :class="{ done: lesson.done }" aria-live="polite">
+    <header>
+      <span class="step">STEP {{ lesson.index + 1 }}/{{ lesson.total }}</span>
+      <h2>{{ lesson.title }}<span v-if="lesson.done" class="check">✓</span></h2>
+    </header>
+    <p>{{ lesson.text }}</p>
+    <footer>
+      <span><kbd v-for="k in lesson.keys" :key="k">{{ k }}</kbd></span>
+      <b v-if="lesson.count > 1" class="count">{{ lesson.progress }}/{{ lesson.count }}</b>
+      <small><kbd>Enter</kbd> 跳過</small>
+    </footer>
+  </section>
 
   <!-- 蓄力條：顏色從綠到紅；亮框是 GOOD 區、中間的白色小區間是 PERFECT -->
   <div v-if="charge" class="meter" aria-hidden="true">
@@ -485,6 +515,16 @@ onBeforeUnmount(() => {
       </p>
       <button type="button" class="item" @click="playAgain">再來一場</button>
       <button type="button" class="item" @click="level = null">換難度</button>
+      <button type="button" class="item" @click="emit('exit')">回主畫面</button>
+    </section>
+  </div>
+  <!-- 教學完成 -->
+  <div v-else-if="lesson?.finished" class="pause">
+    <section class="panel">
+      <h2>教學完成！</h2>
+      <p class="summary">{{ lesson.total }} 個步驟都完成了，可以到「開始遊戲」挑戰 1 對 1。</p>
+      <button type="button" class="item" @click="tutorial.dismiss()">繼續自由練習</button>
+      <button type="button" class="item" @click="restartTutorial">重新開始教學</button>
       <button type="button" class="item" @click="emit('exit')">回主畫面</button>
     </section>
   </div>
@@ -919,6 +959,78 @@ kbd {
   color: #2b201b;
   font: bold 12px sans-serif;
   text-align: center;
+}
+
+/* 教學的說明卡：放上方中間，做到了變橘色 */
+.lesson {
+  position: fixed;
+  top: 12px;
+  left: 50%;
+  width: min(440px, calc(100vw - 32px));
+  box-sizing: border-box;
+  padding: 10px 16px 12px;
+  border-left: 4px solid #e0733f;
+  border-radius: 6px;
+  background: rgba(21, 27, 58, 0.85);
+  color: #fcf9f2;
+  font-family: sans-serif;
+  transform: translateX(-50%);
+  transition: background 0.2s;
+}
+
+.lesson.done {
+  background: rgba(224, 115, 63, 0.92);
+}
+
+.lesson header {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.lesson .step {
+  color: #f2c14e;
+  font: bold 12px sans-serif;
+  letter-spacing: 0.08em;
+}
+
+.lesson.done .step {
+  color: #fcf9f2;
+}
+
+.lesson h2 {
+  margin: 0;
+  font-size: 18px;
+}
+
+.lesson .check {
+  margin-left: 8px;
+}
+
+.lesson p {
+  margin: 6px 0 8px;
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.lesson footer {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 13px;
+}
+
+.lesson .count {
+  font-size: 15px;
+}
+
+.lesson small {
+  margin-left: auto;
+  color: #c9c3d9;
+}
+
+.lesson.done small {
+  color: #fcf9f2;
 }
 
 .pause {

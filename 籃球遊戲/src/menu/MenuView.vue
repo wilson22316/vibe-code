@@ -19,7 +19,7 @@ const emit = defineEmits(['start'])
 const MAIN_ITEMS = [
   { label: '開始遊戲', to: 'modes' },
   { label: '練習模式', play: 'practice' },
-  { label: '教學模式', soon: true },
+  { label: '教學模式', play: 'tutorial' },
   { label: '隊伍配色', to: 'colors' },
   { label: '操作說明', to: 'controls' },
 ]
