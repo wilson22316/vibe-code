@@ -6,20 +6,29 @@ import { FIXED_CAMERA, LEVELS, SHOT_CLOCK, WIN_SCORE, createDuel } from './duel.
 import { FORMATS, createTeamMatch } from './team.js'
 import { createPracticeControls } from './practice.js'
 import { createTutorial } from './tutorial.js'
+import { createDrill } from './drills.js'
 import { loadRecords, recordGame, saveLevel } from './records.js'
 import { play as playSound, unlock as unlockSound } from './sound.js'
 
 // 練習模式：夜晚半場，操控和 1 對 1 相同（見 practice.js），鏡頭、體力也一樣（PRACTICE_RULES），只是沒有對手、不計分。Esc 暫停。
 // mode 是 'duel' 時是 1 對 1：操控相同，場上多一個 AI 對手，輪流進攻、計分（見 duel.js）。
 // 'team' 是半場 3 對 3、'full' 是全場 5 對 5（都在 team.js，賽制見它的 FORMATS）。
-// 'tutorial' 是教學模式：練習模式加上一步一步的說明卡（見 tutorial.js）。
+// 'tutorial'、'teamTutorial' 是教學模式的基本操作、團隊攻防兩課：一步一步的說明卡（見 tutorial.js）；團隊攻防用 team.js 的 2 對 2。
 const props = defineProps({ mode: { type: String, default: 'practice' } })
-const emit = defineEmits(['exit'])
+const emit = defineEmits(['exit', 'switch']) // switch：換到別的畫面（教學完成後去下一課）
+const lessonName = { tutorial: 'basic', teamTutorial: 'team' }[props.mode] ?? null // 教學的哪一課
+// 練習項目（見 drills.js）：'spotShooting' 定點投籃、'layupDrill' 上籃練習；'practice' 是自由投籃
+const drillKind = { spotShooting: 'spot', layupDrill: 'layup' }[props.mode] ?? null
+const PRACTICE_ITEMS = [
+  { mode: 'practice', label: '自由投籃' },
+  { mode: 'spotShooting', label: '定點投籃' },
+  { mode: 'layupDrill', label: '上籃練習' },
+]
 
 const stage = ref(null)
 const status = ref('載入中…')
 const paused = ref(false)
-const showHint = ref(props.mode !== 'tutorial') // 左上角的操作說明，按 R 切換（教學模式的說明卡已有要按的鍵，預設不顯示）
+const showHint = ref(!lessonName) // 左上角的操作說明，按 R 切換（教學模式的說明卡已有要按的鍵，預設不顯示）
 const charge = ref(null) // 蓄力中：{ power, ideal, perfect, good }（0～1）
 const stats = ref({ shots: 0, makes: 0 })
 const toast = ref(null) // { message, made }
@@ -70,9 +79,9 @@ function moment(kind) {
 // 1 對 1：分數、球權、著火、難度、結果
 const match = ref({ you: 0, foe: 0, offense: 'you', fire: { you: false, foe: false } })
 const winner = ref(null) // 'you' 或 'foe'（結果畫面跳出來時才設）
-const level = ref(null) // 選好難度才開始；null 時顯示難度選單
-const versus = props.mode !== 'practice' && props.mode !== 'tutorial' // 對戰模式（1 對 1、3 對 3、5 對 5）
-const format = FORMATS[props.mode] ?? null // 3 對 3、5 對 5 的賽制
+const level = ref(lessonName === 'team' ? 'easy' : null) // 選好難度才開始；null 時顯示難度選單（教學固定簡單）
+const format = FORMATS[props.mode] ?? null // 3 對 3、5 對 5 的賽制（團隊攻防教學也是）
+const versus = props.mode === 'duel' || Boolean(format) // 對戰模式（1 對 1、3 對 3、5 對 5）和團隊攻防教學
 const full = Boolean(format?.full) // 全場 5 對 5：計時制，沒有賽末點和絕殺重播
 const LOCK_KEY = 'basketball.team.lock'
 const playerLock = ref(localStorage.getItem(LOCK_KEY) !== '0') // 預設只操作一人；關掉則恢復傳球/防守自動切換全隊
@@ -114,7 +123,9 @@ function gradeGame(won, stats, margin) {
 }
 
 // 1 對 1 用 duel.js、3 對 3 和 5 對 5 用 team.js，兩個的介面相同（下面都叫 duel）
-const createMatch = format ? (options) => createTeamMatch({ ...options, format, playerLock: playerLock.value }) : createDuel
+const createMatch = format
+  ? (options) => createTeamMatch({ ...options, format, playerLock: lessonName ? true : playerLock.value }) // 教學只操作自己
+  : createDuel
 const duel = versus
   ? createMatch({
         onSound: playSound,
@@ -124,6 +135,7 @@ const duel = versus
           if (gamePoint.value && !wasPoint) showBanner('GAME POINT', 'point')
         },
         onMessage: (message) => showToast(message, false),
+        onLesson: (kind) => tutorial?.event(kind),
         onMoment(kind) {
           if (kind === 'block') {
             moment('block')
@@ -153,15 +165,25 @@ const PRACTICE_RULES = { fixedCamera: FIXED_CAMERA, stamina: true }
 
 // 教學模式：lesson 是說明卡要顯示的內容（見 tutorial.js 的 onChange）
 const lesson = ref(null)
-const tutorial = props.mode === 'tutorial' ? createTutorial({ baseRules: PRACTICE_RULES, onChange: (v) => (lesson.value = v) }) : null
+const tutorial = lessonName
+  ? createTutorial({ lesson: lessonName, match: duel, baseRules: duel?.rules ?? PRACTICE_RULES, onChange: (v) => (lesson.value = v) })
+  : null
+if (lessonName === 'team') duel.setLevel('easy')
+
+// 練習項目：drillView 是說明卡和結果要顯示的內容（見 drills.js 的 onChange）
+const drillView = ref(null)
+const drill = drillKind
+  ? createDrill({ kind: drillKind, baseRules: PRACTICE_RULES, onChange: (v) => (drillView.value = v), onMessage: (m) => showToast(m, false) })
+  : null
 
 function restartTutorial() {
-  controls.reset()
+  if (duel) duel.restart()
+  else controls.reset()
   tutorial.restart()
 }
 
 const controls = createPracticeControls({
-  rules: duel?.rules ?? tutorial?.rules ?? PRACTICE_RULES,
+  rules: tutorial?.rules ?? duel?.rules ?? drill?.rules ?? PRACTICE_RULES,
   onSound: playSound,
   onCharge(value) {
     charge.value = value
@@ -178,6 +200,7 @@ const controls = createPracticeControls({
     const points = duel?.result(result)
     showToast(points ? `${message} +${points}` : message, made)
     tutorial?.result(result)
+    drill?.result(result)
     if (made && result.kind === 'Dunk' && !ended) moment('dunk')
   },
 })
@@ -288,7 +311,10 @@ function frame(delta) {
     if (!paused.value) runReplay(delta)
     return
   }
-  const waiting = paused.value || (duel && !level.value) || Boolean(lesson.value?.finished) // 暫停中、還沒選難度，或教學完成畫面
+  // 練習項目的倒數、計時（倒數中不能動，但時間要走）
+  if (drill && !paused.value && !status.value) drill.update(delta, controls.state())
+  // 暫停中、還沒選難度、教學完成畫面，或練習項目倒數中、結束時
+  const waiting = paused.value || (duel && !level.value) || Boolean(lesson.value?.finished) || Boolean(drill?.frozen())
   let scale = 1
   if (hitStopLeft > 0 && !waiting) {
     hitStopLeft -= delta
@@ -338,7 +364,7 @@ function onKey(event) {
   if (event.code === 'KeyV' && !event.repeat && !status.value && !paused.value && !(duel && !level.value)) {
     showToast(`視角：${controls.nextView()}`, false)
   }
-  if (event.key === 'Escape' && !lesson.value?.finished) setPaused(!paused.value)
+  if (event.key === 'Escape' && !lesson.value?.finished && drillView.value?.phase !== 'over') setPaused(!paused.value)
   if (event.code === 'Enter' && tutorial && !paused.value) tutorial.skip() // 教學：跳過這一步
 }
 
@@ -355,8 +381,9 @@ onMounted(() => {
     () => {
       status.value = ''
       controls.start(court)
-      tutorial?.start(court)
       duel?.start(court, controls, foeColors(), loadColors())
+      drill?.start(controls)
+      tutorial?.start(court)
     },
     (err) => {
       status.value = `模型載入失敗：${err.message ?? err}`
@@ -382,7 +409,7 @@ onBeforeUnmount(() => {
 
   <!-- 對戰的計分板：仿室內 LED 計分板（隊名、分數、球權箭頭、時間、進攻時間；5 對 5 最下面那行是第幾節，
        分數下面是這節的團隊犯規，滿了〔再犯就罰球〕變紅）；暫停還沒做 -->
-  <div v-if="duel" class="board" :class="{ point: gamePoint }" aria-hidden="true">
+  <div v-if="duel && !lessonName" class="board" :class="{ point: gamePoint }" aria-hidden="true">
     <div class="side">
       <span class="name" :class="{ fire: match.fire.you }">{{ NAMES[0] }}</span>
       <span class="led score" data-ghost="88">{{ match.you }}</span>
@@ -406,7 +433,7 @@ onBeforeUnmount(() => {
       </span>
     </div>
   </div>
-  <div v-else class="stats">
+  <div v-else-if="!drill" class="stats">
     <span>投籃 <b>{{ stats.shots }}</b></span>
     <span>命中 <b>{{ stats.makes }}</b></span>
     <span>命中率 <b>{{ stats.shots ? `${Math.round((stats.makes / stats.shots) * 100)}%` : '—' }}</b></span>
@@ -455,6 +482,25 @@ onBeforeUnmount(() => {
   </div>
 
   <p v-if="banner" class="banner" :class="banner.kind">{{ banner.text }}</p>
+  <p v-if="drillView?.phase === 'countdown' && !status" class="banner">{{ drillView.count }}</p>
+
+  <!-- 練習項目的說明卡：項目、剩餘時間、分數；定點投籃另外顯示第幾個點、這個點投了幾球（★ 是 2 分球） -->
+  <section v-if="drillView && drillView.phase !== 'over' && !status" class="lesson drill" aria-live="polite">
+    <header>
+      <h2>{{ drillView.title }}</h2>
+      <b class="clock" :class="{ low: Number(drillView.time) <= 10 }">{{ drillView.time }}</b>
+    </header>
+    <p>{{ drillView.rules }}</p>
+    <footer>
+      <template v-if="drillView.kind === 'spot'">
+        <span>第 {{ drillView.spot }}/5 點</span>
+        <span class="balls"><i v-for="n in 5" :key="n" :class="{ used: n <= drillView.ball }">{{ n === 5 ? '★' : '●' }}</i></span>
+        <b class="count">{{ drillView.score }} 分</b>
+      </template>
+      <b v-else class="count">進球 {{ drillView.makes }}</b>
+      <small>最佳 {{ drillView.best }}</small>
+    </footer>
+  </section>
   <p v-if="replaying" class="replay">● REPLAY<small>空白鍵跳過</small></p>
 
   <!-- 體力條：突破、跳、抄球、切入會用掉，太低時變紅（跑不快、投不準、不能突破） -->
@@ -470,7 +516,7 @@ onBeforeUnmount(() => {
       <button v-for="(spec, name) in LEVELS" :key="name" type="button" class="item" @click="startGame(name)">
         {{ spec.label }}<small v-if="name === records.level">上次選的</small>
       </button>
-      <div v-if="format" class="item switcher">
+      <div v-if="format && !lessonName" class="item switcher">
         <span>操控模式</span>
         <div class="switch-ctrl">
           <button type="button" class="arrow-btn" aria-label="上一個操控模式" @click="togglePlayerLock">
@@ -519,10 +565,33 @@ onBeforeUnmount(() => {
     </section>
   </div>
   <!-- 教學完成 -->
+  <!-- 練習項目結束 -->
+  <div v-else-if="drillView?.phase === 'over'" class="pause">
+    <section class="panel">
+      <h2>{{ drillView.title }}結束</h2>
+      <p class="summary">
+        <template v-if="drillView.kind === 'spot'">得分 {{ drillView.score }}・</template>進球 {{ drillView.makes }}/{{ drillView.shots }}・命中率
+        {{ drillView.shots ? `${Math.round((drillView.makes / drillView.shots) * 100)}%` : '—' }}
+      </p>
+      <p class="summary">
+        最佳紀錄 {{ drillView.result.best }}{{ drillView.kind === 'spot' ? ' 分' : ' 球' }}
+        <b v-if="drillView.result.newBest" class="new">新紀錄！</b>
+      </p>
+      <button type="button" class="item" @click="drill.restart()">再來一次</button>
+      <button v-for="item in PRACTICE_ITEMS.filter((i) => i.mode !== props.mode)" :key="item.mode" type="button" class="item" @click="emit('switch', item.mode)">
+        換{{ item.label }}
+      </button>
+      <button type="button" class="item" @click="emit('exit')">回主畫面</button>
+    </section>
+  </div>
   <div v-else-if="lesson?.finished" class="pause">
     <section class="panel">
       <h2>教學完成！</h2>
-      <p class="summary">{{ lesson.total }} 個步驟都完成了，可以到「開始遊戲」挑戰 1 對 1。</p>
+      <p class="summary">
+        {{ lesson.total }} 個步驟都完成了，<template v-if="lesson.lesson === 'basic'">下一課教傳球和防守。</template
+        ><template v-else>可以到「開始遊戲」挑戰 3 對 3 了。</template>
+      </p>
+      <button v-if="lesson.lesson === 'basic'" type="button" class="item" @click="emit('switch', 'teamTutorial')">下一課：團隊攻防</button>
       <button type="button" class="item" @click="tutorial.dismiss()">繼續自由練習</button>
       <button type="button" class="item" @click="restartTutorial">重新開始教學</button>
       <button type="button" class="item" @click="emit('exit')">回主畫面</button>
@@ -531,8 +600,8 @@ onBeforeUnmount(() => {
   <div v-else-if="paused" class="pause">
     <section class="panel">
       <h2>暫停</h2>
-      <button type="button" class="item" @click="setPaused(false)">{{ duel ? '繼續比賽' : '繼續練習' }}</button>
-      <div v-if="format" class="item switcher">
+      <button type="button" class="item" @click="setPaused(false)">{{ duel && !lessonName ? '繼續比賽' : '繼續練習' }}</button>
+      <div v-if="format && !lessonName" class="item switcher">
         <span>操控模式</span>
         <div class="switch-ctrl">
           <button type="button" class="arrow-btn" aria-label="上一個操控模式" @click="togglePlayerLock">
@@ -1031,6 +1100,30 @@ kbd {
 
 .lesson.done small {
   color: #fcf9f2;
+}
+
+/* 練習項目的說明卡：右上角是剩餘時間，最後 10 秒變紅 */
+.drill header {
+  justify-content: space-between;
+}
+
+.drill .clock {
+  font: bold 22px monospace;
+  color: #f2c14e;
+}
+
+.drill .clock.low {
+  color: #ff6b5b;
+}
+
+.drill .balls i {
+  margin-right: 2px;
+  font-style: normal;
+  color: #f2c14e;
+}
+
+.drill .balls i.used {
+  color: #5d6280;
 }
 
 .pause {

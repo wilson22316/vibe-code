@@ -205,7 +205,8 @@ export const shotSideError = (grade) => THREE.MathUtils.degToRad(gauss() * SHOT_
 //   pass(direction) 按了 F 要傳球（direction 是方向鍵的方向或 null；回傳 true 表示傳出去了）、
 //   onRelease({ kind, spot, from }) 玩家出手的那一刻（跳投、上籃、灌籃；罰球不算。5 對 5 判投籃犯規用）、
 //   canBlock() 對手剛出手的球現在能不能空中補蓋（被吹投籃犯規的那一球不行）、
-//   fullCourt 全場（5 對 5）：有兩個籃框，physics.aimAt 切換現在進攻哪一個；可以跑到另一個半場
+//   fullCourt 全場（5 對 5）：有兩個籃框，physics.aimAt 切換現在進攻哪一個；可以跑到另一個半場、
+//   anchored 站在原地不能移動、突破（練習項目的定點投籃）
 // onSound(name, ...args) 要播音效（名字見 sound.js）
 export function createPracticeControls({
   onCharge = () => {},
@@ -562,7 +563,7 @@ export function createPracticeControls({
   // 突破：要按著方向鍵。馬上轉向那個方向，接下來 BURST_SECONDS 秒加速（見 move）
   function startBurst() {
     const dir = inputDirection()
-    if (!dir || burstWait > 0 || tired()) return
+    if (!dir || burstWait > 0 || tired() || rules.anchored) return
     spend('burst')
     onSound('squeak')
     burst = BURST_SECONDS
@@ -667,6 +668,11 @@ export function createPracticeControls({
 
   // 自由移動：方向鍵用衝刺速度移動，突破中再加速（投籃動作中由 updateShot 移動）
   function move(delta) {
+    if (rules.anchored) {
+      speed = 0
+      setClip(standClip())
+      return
+    }
     const dir = inputDirection()
     const spot = !hasBall && !dir && held.has('KeyA') ? rules.guardSpot?.() : null
     if (spot) {

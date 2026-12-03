@@ -39,3 +39,30 @@ export function recordGame(won, seconds, mode = 'duel') {
   }, mode)
   return { ...saved, newBest, newFastest }
 }
+
+// 練習項目（drills.js）的最佳紀錄：{ spot: 定點投籃最高分, layup: 上籃練習最多進球 }，存在另一個 key
+const DRILL_KEY = 'basketball.drillRecords'
+
+export function loadDrillBest(kind) {
+  try {
+    const saved = JSON.parse(localStorage.getItem(DRILL_KEY))
+    return Number(saved?.[kind]) || 0
+  } catch {
+    return 0
+  }
+}
+
+// 記下這次的分數，回傳 { best 更新後的最佳紀錄, newBest 有沒有破紀錄 }
+export function recordDrill(kind, score) {
+  const best = loadDrillBest(kind)
+  const newBest = score > best
+  if (newBest) {
+    try {
+      const saved = JSON.parse(localStorage.getItem(DRILL_KEY)) ?? {}
+      localStorage.setItem(DRILL_KEY, JSON.stringify({ ...saved, [kind]: score }))
+    } catch {
+      // 存不進去時，只是下次不會記得
+    }
+  }
+  return { best: Math.max(best, score), newBest }
+}
