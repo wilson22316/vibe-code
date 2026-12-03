@@ -55,7 +55,7 @@ const BASIC_STEPS = [
   {
     key: 'layup',
     title: '上籃',
-    text: '離籃框 6 公尺內，朝籃框跑的時候點一下空白鍵，會自動跑到籃下上籃。上籃進 1 球。',
+    text: '離籃框 8 公尺內，朝籃框跑的時候點一下空白鍵，會自動跑到籃下上籃；起跳時再按一下空白鍵對準力道條會更準。上籃進 1 球。',
     keys: ['方向鍵', '空白鍵'],
     count: 1,
   },
@@ -224,8 +224,9 @@ export function createTutorial({ lesson = 'basic', match = null, baseRules = {},
     start,
     update,
     // 出手時的判定（practice.js 的 onShot）
-    shot(grade) {
-      if (!free && !finished && step().key === 'charge' && (grade === 'perfect' || grade === 'good')) advance()
+    shot(grade, kind) {
+      // 只算跳投（上籃、灌籃的第二下也會送判定，不算）
+      if (!free && !finished && step().key === 'charge' && kind === 'jump' && (grade === 'perfect' || grade === 'good')) advance()
     },
     // 每球的結果（practice.js 的 onResult）
     result({ made, kind }) {

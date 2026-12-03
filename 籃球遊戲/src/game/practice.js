@@ -58,9 +58,17 @@ const SHOT_ERROR = {
 const JUMP_DRIFT = 0.5
 const JUMP_DRIFT_MAX = 1.8
 // 切入：往籃框移動（方向差 DRIVE_ANGLE 度內）、離籃框 DRIVE_RANGE m 內按空白鍵，灌籃（太近、或 1 對 1 對手還在旁邊時改成上籃）。
+// 還太遠（drivePlan 排不出路線）就繼續跑，到距離才起跳。
 // ↑ 是往籃框後方的點走，靠近籃框時和「朝籃框」差很多，所以角度放寬；出手前角色會直接轉向籃框
-const DRIVE_RANGE = 6
+const DRIVE_RANGE = 8
 const DRIVE_ANGLE = 75
+// 上籃、灌籃的力道條：切入動作開始時從 0 往上加，到出手那一格滿；在 DRIVE_IDEAL 附近（約起跳的時候）再按一下空白鍵，判定區同跳投。
+// 判定的影響：上籃的隨機誤差乘上 DRIVE_GRADE_ERROR；沒按的話照 good（原本的命中率）。
+// 灌籃 miss：球放在籃框前緣（往角色那側 DUNK_MISS_OFFSET m）往下塞，砸框彈出來
+const DRIVE_IDEAL = 0.75
+const DRIVE_GRADE_ERROR = { perfect: 0.3, good: 1, miss: 2.2 } // 物理模擬（籃框前 0.7 m 打板）：perfect 約 100%、good 約 93%、miss 約 50%
+const DUNK_MISS_OFFSET = 0.28 // 物理模擬（球心在籃框上方 0.1～0.25 m）：0.2 m 還會進，0.25 m 以上一定砸框彈出
+const DUNK_MISS_LIFT = 0.15 // Dunk 出手那一格球心約 2.87 m、比籃框低，miss 時抬到籃框上方這麼高
 // 籃下的跳投改成打板：離籃框 BANK_RANGE m 內，而且不是從底線附近（和籃板太平行、打不到板）出手時
 const BANK_RANGE = 3
 const BANK_MIN_FRONT = 0.6 // 出手點要在籃框前方（往球場那側）至少這麼遠
@@ -187,7 +195,7 @@ export function shotSpeedRatio(grade, power, ideal) {
 export const shotSideError = (grade) => THREE.MathUtils.degToRad(gauss() * SHOT_ERROR[grade].side)
 
 // onCharge({ power, ideal, perfect, good }) 蓄力中每格呼叫，放開時傳 null；
-// onShot(grade) 出手時呼叫（perfect、good、miss、late 太晚自動出手、layup、dunk）；
+// onShot(grade, kind) 出手時呼叫（perfect、good、miss、late 太晚自動出手、layup、dunk；kind 是 jump、set、Layup、Dunk，開始切入時沒有）；
 // onResult({ made, message, shots, makes, spot, by }) 每球判定後呼叫（spot：出手動作開始時出手者的位置；by：出手者的 id，
 //   玩家操控的角色是它的 id（主角是 'you'），1 對 1 的對手是 'foe'）；
 // rules：對戰模式（duel.js）加的規則，都可以不給——
@@ -264,6 +272,7 @@ export function createPracticeControls({
   const chargeInfo = () => ({ power, ideal: idealPower(), perfect: PERFECT_ZONE * zoneScale(), good: GOOD_ZONE * zoneScale() })
   let heard = null // 場上的球上一格的狀態（聽打框、打板、落地用）
   let chargeTime = 0
+  let frozen = false // 這一格是暫停狀態（update 收到 paused）
   let power = 0
   let shotTime = 0
   let releaseLocal = null // Shoot 出手那一格球在角色座標的位置
@@ -278,10 +287,15 @@ export function createPracticeControls({
   function onKeyDown(event) {
     if (!KEYS.has(event.code)) return
     event.preventDefault()
-    if (event.repeat) return
+    if (event.repeat || frozen) return // 暫停、倒數、結算畫面時不接受操作（免得暫停中按空白鍵定力道條）
     held.add(event.code)
     if (mode === 'ft') {
       if (event.code === 'Space' && hasBall) startShot('set') // 罰球：只能按空白鍵出手
+      return
+    }
+    // 上籃、灌籃中再按一下空白鍵：定力道條
+    if (event.code === 'Space' && mode === 'shoot' && DRIVES[shot?.kind] && !shot.ball && !shot.grade && !shot.taken) {
+      gradeDrive()
       return
     }
     if (mode !== 'free') return
@@ -396,7 +410,7 @@ export function createPracticeControls({
   // 重新開球（一開始，以及對戰模式每次換球權）：ball 手上有沒有球、position 站哪裡（預設是開球位置），面向籃框；
   // 沒球的話是防守方，背對籃框
   function reset({ ball = true, position = START } = {}) {
-    if (shot?.holding) onCharge(null)
+    if (shot?.holding || (DRIVES[shot?.kind] && !shot?.ball)) onCharge(null)
     mode = 'free'
     act = null
     shot = null
@@ -418,7 +432,7 @@ export function createPracticeControls({
   // 投籃、跳躍等動作做到一半時不要換（見 busy）
   function bind(next, { ball = false, catchBall = false } = {}) {
     if (next === actor) return
-    if (shot?.holding) onCharge(null)
+    if (shot?.holding || (DRIVES[shot?.kind] && !shot?.ball)) onCharge(null)
     if (shot && !shot.ball) shot = null // 還沒出手的投籃（不會發生，保險）
     actor = next
     character = next.root
@@ -444,6 +458,7 @@ export function createPracticeControls({
   // 玩家自己的投籃動作還沒做完時（例如在邊線外出手、球一離手就出界），shot 還要留給動作用，只把球拿掉
   function takeBall() {
     freeBall.visible = false
+    if (DRIVES[shot?.kind] && !shot.ball && !shot.grade) onCharge(null) // 切入還沒出手就被收走（節末時間到）：收掉力道條
     if (mode === 'shoot' && shot) {
       shot.ball = null
       shot.taken = true
@@ -504,7 +519,7 @@ export function createPracticeControls({
 
   // 罰球（5 對 5）：站上罰球線、拿好球、面向籃框，只能按空白鍵出手（定點投籃）；出手後恢復一般操控
   function freeThrow(position) {
-    if (shot?.holding) onCharge(null)
+    if (shot?.holding || (DRIVES[shot?.kind] && !shot?.ball)) onCharge(null)
     freeBall.visible = false
     shot = null
     mode = 'ft'
@@ -829,7 +844,7 @@ export function createPracticeControls({
     shot.ratio = shotSpeedRatio(grade, power, ideal)
     shot.side = shotSideError(grade)
     onCharge(null)
-    onShot(late ? 'late' : grade)
+    onShot(late ? 'late' : grade, shot.kind)
     const rest = SHOTS[shot.kind].release - shotTime
     actor.setTimeScale(rest > 0 ? Math.max(1, rest / CATCH_UP) : 1)
   }
@@ -895,7 +910,7 @@ export function createPracticeControls({
     character.rotation.y = plan.heading
     onShot(name === 'Dunk' ? 'dunk' : 'layup')
     spend('drive')
-    shot = { kind: name, by: me(), spot: character.position.clone(), air: plan.air, ball: null, from: null, judged: false, judgedAt: 0 }
+    shot = { kind: name, by: me(), spot: character.position.clone(), air: plan.air, ball: null, from: null, judged: false, judgedAt: 0, start: plan.start, grade: null }
     speed = 0
     setClip(name, DRIVE_FADE, plan.start)
   }
@@ -909,20 +924,44 @@ export function createPracticeControls({
   }
 
   // 上籃：找打板進球的速度再加上隨機誤差；灌籃：球從籃框往下塞，直接算進
+  // 上籃、灌籃的力道條：從切入動作開始到出手那一格，0 → 1
+  function drivePower() {
+    const drive = DRIVES[shot.kind]
+    return THREE.MathUtils.clamp((shotTime - shot.start) / (drive.release - shot.start), 0, 1)
+  }
+  const driveCharge = () => ({ power: drivePower(), ideal: DRIVE_IDEAL, perfect: PERFECT_ZONE * zoneScale(), good: GOOD_ZONE * zoneScale() })
+
+  function gradeDrive() {
+    shot.grade = gradeShot(drivePower(), DRIVE_IDEAL, zoneScale())
+    onCharge(null)
+    onShot(shot.grade, shot.kind)
+  }
+
   function releaseDrive() {
     const from = driveLocal[shot.kind].clone().applyAxisAngle(THREE.Object3D.DEFAULT_UP, character.rotation.y).add(character.position)
+    if (!shot.grade) {
+      shot.grade = 'good' // 沒按第二下：照原本的命中率
+      onCharge(null)
+    }
+    const dunkMiss = shot.kind === 'Dunk' && shot.grade === 'miss'
     let v
     if (shot.kind === 'Dunk') {
+      // miss：球往角色那側挪到籃框前緣，砸框彈出來
+      // Dunk 出手那一格球心比籃框低，要先抬到籃框上方才砸得到框
+      if (dunkMiss) {
+        from.add(new THREE.Vector3(character.position.x - physics.rim.x, 0, character.position.z - physics.rim.z).setLength(DUNK_MISS_OFFSET))
+        from.y = Math.max(from.y, physics.rim.y + DUNK_MISS_LIFT)
+      }
       v = new THREE.Vector3(Math.sin(character.rotation.y) * 0.3, -2.5, Math.cos(character.rotation.y) * 0.3)
     } else {
       const angle = shotAngle(from)
       v = physics.bankShotVelocity(from) ?? physics.launchVelocity(from, angle, physics.idealSpeed(from, angle) ?? SHOT_SPEED_MIN)
-      const contest = shotError(from)
-      v.multiplyScalar(1 + gauss() * LAYUP_ERROR.speed * contest)
-      v.applyAxisAngle(THREE.Object3D.DEFAULT_UP, THREE.MathUtils.degToRad(gauss() * LAYUP_ERROR.side * contest))
+      const k = shotError(from) * DRIVE_GRADE_ERROR[shot.grade]
+      v.multiplyScalar(1 + gauss() * LAYUP_ERROR.speed * k)
+      v.applyAxisAngle(THREE.Object3D.DEFAULT_UP, THREE.MathUtils.degToRad(gauss() * LAYUP_ERROR.side * k))
     }
     launchBall(from, v)
-    if (shot.kind === 'Dunk') shot.ball.scored = true
+    if (shot.kind === 'Dunk' && !dunkMiss) shot.ball.scored = true
     rules.onRelease?.({ kind: shot.kind, spot: shot.spot, from })
   }
 
@@ -959,7 +998,7 @@ export function createPracticeControls({
     if (shot.kind === 'set') message = { you: b.scored ? '罰球進了！' : '罰球沒進', mate: b.scored ? '隊友罰進！' : '隊友罰球沒進', foe: b.scored ? '對手罰進' : '對手罰球沒進' }[side]
     else if (side === 'foe') message = b.scored ? '對手進球' : '對手沒進'
     else if (side === 'mate') message = b.scored ? '隊友進球！' : '隊友沒進'
-    else if (shot.kind === 'Dunk') message = '灌籃！'
+    else if (shot.kind === 'Dunk') message = b.scored ? '灌籃！' : '灌籃砸框沒進'
     else if (shot.kind === 'Layup') message = b.scored ? '上籃進球！' : '上籃沒進'
     else message = b.scored ? (b.touchedRim || b.touchedBoard ? '進球！' : '空心進球！') : physics.missReason(b, shot.from)
     onResult({ made: b.scored, message, shots, makes, spot: shot.spot, by: shot.by, kind: shot.kind })
@@ -970,6 +1009,7 @@ export function createPracticeControls({
     if (drive) {
       shotTime += delta
       driveMove(delta, drive)
+      if (!shot.ball && !shot.grade && !shot.taken) onCharge(driveCharge())
       if (!shot.ball && !shot.taken && shotTime >= drive.release) releaseDrive()
     } else {
       shotTime = actor.actionTime() // 跳投的動作會放慢或快轉，直接看動作播到哪
@@ -1139,6 +1179,7 @@ export function createPracticeControls({
   }
 
   function update(delta, paused) {
+    frozen = Boolean(paused)
     if (!stage || paused) return
     delta = Math.min(delta, 0.1) // 分頁切回來時的第一格可能隔了很久
     updateEmote()

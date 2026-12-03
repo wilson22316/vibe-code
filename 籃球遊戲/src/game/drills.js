@@ -18,7 +18,9 @@ const NEXT_WAIT = 0.4 // 判定後隔幾秒把球交回手上
 const BALLS = 5 // 定點投籃每個點幾球
 const MONEY_BALL = 2 // 每個點最後一球的分數
 const SPOT_OUT = 0.4 // 定點投籃站在三分線外多遠
-const LAYUP_START = 5.5 // 上籃練習的起跑點離籃框多遠（要在切入範圍 6 m 內，一起跑按空白鍵就會上籃）
+const LAYUP_START = 5.5 // 上籃練習的起跑點離籃框多遠（在切入範圍內，一起跑按空白鍵就會上籃）
+// 定點投籃的鏡頭：每換一個點，注視點移到角色和籃框的中間，鏡頭往角色那側轉 CAMERA_TURN 倍的角度（全轉的話底角會跑到圍欄外）
+const CAMERA_TURN = 0.4
 // ==============================
 
 const R = COURT.THREE_RADIUS + SPOT_OUT
@@ -47,7 +49,9 @@ export const DRILLS = {
 //   phase 是 countdown（倒數中）、play、buzzer（時間到、等空中那一球）、over（結束，result 是 { best, newBest }）
 // onMessage(text) 要顯示的短訊息
 export function createDrill({ kind, baseRules = {}, onChange = () => {}, onMessage = () => {} }) {
-  const rules = kind === 'spot' ? { ...baseRules, anchored: true } : { ...baseRules, dunkOpen: () => false }
+  // 定點投籃的鏡頭用自己的一份（練習模式的固定鏡頭是共用的，不能改到它）
+  const camera = baseRules.fixedCamera && { position: baseRules.fixedCamera.position.clone(), target: baseRules.fixedCamera.target.clone(), yaw: 0 }
+  const rules = kind === 'spot' ? { ...baseRules, anchored: true, fixedCamera: camera } : { ...baseRules, dunkOpen: () => false }
   let controls = null
   let phase = 'countdown'
   let count = COUNTDOWN
@@ -83,6 +87,10 @@ export function createDrill({ kind, baseRules = {}, onChange = () => {}, onMessa
   // 站到這一球的位置，球回到手上
   function place() {
     const at = kind === 'spot' ? SPOTS[Math.floor(index / BALLS)] : LAYUP_SPOTS[index % LAYUP_SPOTS.length]
+    if (kind === 'spot' && camera) {
+      camera.target.set(at[0] / 2, camera.target.y, (at[1] + NIGHT_BASKET_Z) / 2)
+      camera.yaw = Math.atan2(at[0], at[1] - NIGHT_BASKET_Z) * CAMERA_TURN
+    }
     controls.reset({ ball: true, position: new THREE.Vector3(at[0], 0, at[1]) })
   }
 
