@@ -80,6 +80,34 @@ const TIP_WAIT = 1.5 // 每節開始時多等一下才發球，讓玩家看清�
 const FULL_SCORE_DELAY = 1.2 // 全場進球後隔幾秒就開始發球（不等慶祝做完）
 // 每節開始的站位（相對進攻的籃框，同 SPOTS）：接球的人在發球的人旁邊，其他三人在前場散開
 const TIP_SPOTS = [[2.5, 9.0], [-1.0, 6.0], [5.0, 3.5]]
+// 跳球（全場第 1 節開場）：兩隊 0 號在中圈各站自己後場那側 JUMP_GAP m，其他人站在圈外（JUMP_SPOTS：x、往自己進攻方向幾公尺）。
+// 站好後等 JUMP_WAIT 秒拋球：球從 JUMP_TOSS_FROM m 往上拋到 JUMP_TOSS_PEAK m，落到 JUMP_TIP_HEIGHT m 的那一刻撥球。
+// 玩家按空白鍵起跳（Block），手最高的時刻（離地後 JUMP_REACH 秒）離撥球那一刻越近越好，差超過 JUMP_MISS 秒算沒碰到；
+// 對手從開始起跳到手最高要 JUMP_PRESS 秒，時機誤差照難度（JUMP_AI_ERROR，常態分布的標準差）。誤差小的贏，把球撥給自己的 1 號。
+// 之後各節照 FIBA 交替球權：跳球輸的那隊發第 2 節，之後輪流
+const JUMP_WAIT = 1.5
+const JUMP_GAP = 0.45
+const JUMP_TOSS_FROM = 1.8
+const JUMP_TOSS_PEAK = 3.6
+const JUMP_TIP_HEIGHT = 3.0
+const JUMP_REACH = 7 / 24 // Block 第 7 格離地、第 14 格手最高
+const JUMP_PRESS = 12 / 24 // Block 從第 2 格開始播，到第 14 格手最高
+const JUMP_MISS = 0.3
+const JUMP_AI_ERROR = { easy: 0.22, normal: 0.14, hard: 0.08 }
+const JUMP_SPOTS = [[-2.6, 1.0], [2.6, 1.0], [-2.6, -2.2], [2.6, -2.2]]
+const GRAVITY = 9.8
+const JUMP_PEAK_TIME = Math.sqrt((2 * (JUMP_TOSS_PEAK - JUMP_TOSS_FROM)) / GRAVITY)
+const jumpCenter = new THREE.Vector3(0, 0, FULL_CENTER_Z)
+const JUMP_TIP = JUMP_PEAK_TIME + Math.sqrt((2 * (JUMP_TOSS_PEAK - JUMP_TIP_HEIGHT)) / GRAVITY) // 拋球後幾秒撥球
+// 喊暫停（全場，照 FIBA）：上半場每隊 2 次、下半場 3 次、延長賽每節 1 次（沒用完不累積），第 4 節最後 LATE_SECONDS 秒最多用 TIMEOUTS.late 次。
+// 死球、界外發球還沒傳出去、或自己這隊持球（沒在投籃、傳球）時可以喊；暫停 TIMEOUT_SECONDS 秒，玩家體力回滿，同一隊在最近的線外發球。
+// 第 4 節和延長賽最後 LATE_SECONDS 秒，喊暫停的隊要在後場發球的話改在前場發球線（離前場底線 THROW_IN_LINE m 的邊線外）發，
+// 進攻時間剩 14 秒以上的改成 14。對手被連續得 RUN_TIMEOUT 分（中間沒得分）時會喊暫停
+const TIMEOUTS = { first: 2, second: 3, overtime: 1, late: 2 }
+const TIMEOUT_SECONDS = 3
+const LATE_SECONDS = 120
+const THROW_IN_LINE = 8.325
+const RUN_TIMEOUT = 6
 // 後場的規則（全場）：持球的人過半場 HALF_IN m（雙腳和球都過了）才算球到了前場。在後場拿到球後 backcourt 秒內沒到前場是 8 秒違例；
 // 到了之後持球的人回到中線（中線算後場）、或在後場接到隊友的傳球是回場違例。AI 只傳給過半場 HALF_SAFE m 的隊友
 // （不會回場違例，也不會在後場傳來傳去拖到 8 秒；接球前被推一下也不會回到後場）；前場的界外發球接球點至少過半場 FRONT_RECEIVE m
@@ -202,6 +230,7 @@ export function createTeamMatch({
   onSound = () => {},
   onEnd = () => {},
   onLesson = () => {},
+  onHalftime = () => {},
   format: F = FORMATS.team,
   playerLock: initialLock = true,
 } = {}) {
@@ -238,6 +267,7 @@ export function createTeamMatch({
   let pendingFoul = null // 投籃犯規：{ shooter, count }，球判定後才決定罰幾球（進了照算分、加罰 1 球）
   let nextFT = null // 死球後要罰球：{ shooter, count }
   let nextClock = null // 死球後同一隊繼續界外發球時的進攻時間（被打手犯規、還沒加罰）
+  let nextBack = null // 喊暫停後同一隊繼續發球：8 秒違例接著算（後場已經過了幾秒）
   let ft = null // 罰球中：{ shooter, total 共幾球, done 罰完幾球, wait 下一球還要等幾秒, armed 玩家拿好球了沒, act AI 的出手動作 { time, released } }
   let laterMessage = null // 下一格才顯示的訊息（在 result 裡發的訊息會被投籃結果蓋掉）
   // 教學（只有 F.lesson）：{ offense 這一步由哪隊進攻, hold { you, foe } 這隊的 AI 持球時只運球換位置（不出手、不傳）,
@@ -254,6 +284,12 @@ export function createTeamMatch({
   let gameClock = F.quarterSeconds ?? 0
   let periodOver = false
   let tip = 'you'
+  let swapped = false // 全場：下半場兩隊交換進攻的籃框
+  let jump = null // 跳球中：{ time, tipped, playerAir 玩家最後一次離地的時刻（拋球後幾秒）, wasAir, aiAt, aiErr, aiJumped, told }
+  let levelName = 'normal'
+  const timeouts = { you: TIMEOUTS.first, foe: TIMEOUTS.first } // 全場：這個半場（延長賽是這一節）還能喊幾次暫停
+  const lateUsed = { you: 0, foe: 0 } // 第 4 節最後 LATE_SECONDS 秒用了幾次
+  const run = { you: 0, foe: 0 } // 連續得分（對方得分就歸零；喊暫停也歸零）
   let missed = false
   let looseFor = 0 // 球判定完多久了（搶籃板用）
   let lastFoeShooter = null
@@ -271,11 +307,12 @@ export function createTeamMatch({
       clear: needClear,
       quarter,
       fouls: { ...teamFouls },
+      timeouts: { ...timeouts },
       ft: ft ? { done: ft.done, total: ft.total } : null,
       fire: { you: teamOnFire('you'), foe: teamOnFire('foe') },
     })
   // 每隊進攻哪個籃框（全場：我隊攻原本的、對手攻另一端的）；rim 相對位置的方向（球場在籃框的 +Z 側是 1）
-  const hoopOf = (t) => (F.full && t === 'foe' ? 1 : 0)
+  const hoopOf = (t) => (F.full && (t === 'foe') !== swapped ? 1 : 0) // 下半場（swapped）兩隊換邊
   const dir = () => physics.dir()
   // 相對現在進攻的籃框的位置：x 往右、z 往球場（另一端的籃框整個轉 180 度）
   const spotAt = (v, x, z) => v.set(rim.x + x * dir(), 0, rim.z + z * dir())
@@ -339,7 +376,7 @@ export function createTeamMatch({
     main.ball.getWorldScale(passBall.scale)
     passBall.visible = false
     stage.scene.add(passBall)
-    if (F.full) beginFull('you')
+    if (F.full) beginJump()
     else begin('you')
   }
 
@@ -470,6 +507,7 @@ export function createTeamMatch({
     if (holder) return holder.pos
     if (pass) return pass.released ? passBall.position : pass.from.pos
     if (phase === 'inbound') return inbound.passer.pos
+    if (phase === 'jump') return passBall.visible ? passBall.position : jumpCenter // 跳球：鏡頭對著中圈
     return state.ball?.position ?? null
   }
 
@@ -621,6 +659,8 @@ export function createTeamMatch({
     // 被打手犯規後同一隊繼續發球：進攻時間照犯規當時算的（見 reachFoul）
     if (nextClock !== null) shotClock = nextClock
     nextClock = null
+    if (nextBack !== null && !frontcourt) backTime = nextBack
+    nextBack = null
   }
 
   // 開始發球。玩家：切換操控全隊時，我隊發球操控接球的人、對手發球操控盯接球的人；
@@ -777,6 +817,7 @@ export function createTeamMatch({
     nextSpot = spot
     nextFT = extra.freeThrows ?? null
     nextClock = extra.clock ?? null
+    nextBack = extra.back ?? null
     wait = delay
     holder = null
     pass = null
@@ -952,7 +993,10 @@ export function createTeamMatch({
   function freeThrowResult(made) {
     const { shooter } = ft
     const t = shooter.team
-    if (made) score[t] += 1
+    if (made) {
+      score[t] += 1
+      addRun(t, 1)
+    }
     ft.done++
     if (ft.done < ft.total) {
       ft.wait = FT_WAIT
@@ -1058,10 +1102,11 @@ export function createTeamMatch({
     const thief = pass.intercept
     const passer = pass.from
     pass = null
-    if (phase === 'inbound') {
-      // 界外發球進場了：比賽時間、進攻時間開始走
+    if (phase === 'inbound' || phase === 'jump') {
+      // 界外發球進場了（或跳球撥出去有人接到）：比賽時間、進攻時間開始走
       phase = 'play'
       inbound = null
+      jump = null
     }
     if (thief) {
       if (isCtrl(thief)) onLesson('steal')
@@ -1435,6 +1480,10 @@ export function createTeamMatch({
       updateInbound(delta, controls.state())
       return
     }
+    if (phase === 'jump') {
+      updateJump(delta, controls.state())
+      return
+    }
     if (phase === 'freeThrow') {
       updateFreeThrow(delta)
       return
@@ -1601,6 +1650,147 @@ export function createTeamMatch({
     }
   }
 
+  // ---------- 全場：跳球 ----------
+  // 第 1 節開場：兩隊 0 號在中圈跳球（玩家的角色一定是我隊 0 號），其他人站在圈外
+  function beginJump() {
+    newPossession('you') // 跳球前先照我隊的方向擺鏡頭；撥到球才決定誰進攻
+    phase = 'jump'
+    frontcourt = false
+    backTime = 0
+    for (const t of ['you', 'foe']) {
+      const s = Math.sign(HOOP_Z[hoopOf(t)] - FULL_CENTER_Z) // 這隊進攻的方向（z 的正負）
+      const [jumper, ...rest] = team(t)
+      jumper.pos.set(0, 0, FULL_CENTER_Z - s * JUMP_GAP)
+      rest.forEach((a, i) => a.pos.set(-s * JUMP_SPOTS[i][0], 0, FULL_CENTER_Z + s * JUMP_SPOTS[i][1]))
+    }
+    const [mine, theirs] = [team('you')[0], team('foe')[0]]
+    for (const a of agents) {
+      a.act = null
+      a.clip = null
+      a.stun = 0
+      a.jumped = false
+      a.actor.ball.visible = false
+      const facing = a === mine ? theirs.pos : a === theirs ? mine.pos : new THREE.Vector3(0, 0, FULL_CENTER_Z)
+      a.actor.root.rotation.y = Math.atan2(facing.x - a.pos.x, facing.z - a.pos.z)
+      a.spot.copy(a.pos)
+      if (!isCtrl(a)) setClip(a, a === theirs ? 'Defense' : 'Idle', 1, 0, 0)
+    }
+    control(mine, false)
+    controls.reset({ ball: false, position: mine.pos.clone() })
+    face(mine, theirs.pos, 1)
+    const aiErr = gauss() * JUMP_AI_ERROR[levelName]
+    jump = { time: 0, tipped: false, playerAir: null, wasAir: false, aiAt: JUMP_TIP - JUMP_PRESS + aiErr, aiErr: Math.abs(aiErr), aiJumped: false, told: false }
+    passBall.visible = false
+    panCamera(0, true)
+    report()
+  }
+
+  // 跳球中（每一格）：拋球、記下玩家起跳的時刻、對手起跳，到撥球那一刻比誰的時機準
+  function updateJump(delta, state) {
+    const j = jump
+    if (!j.told) {
+      j.told = true
+      onMessage('跳球！球往下掉時按空白鍵起跳')
+    }
+    j.time += delta
+    const t = j.time - JUMP_WAIT // 拋球後幾秒（負的是還沒拋）
+    if (state.jumping && !j.wasAir) j.playerAir = t
+    j.wasAir = state.jumping
+    const theirs = team('foe')[0]
+    if (!j.aiJumped && t >= j.aiAt) {
+      j.aiJumped = true
+      setClip(theirs, 'Block', 1, 2 / 24, 0.05)
+    }
+    if (j.tipped) {
+      if (pass) updatePass(delta)
+      return
+    }
+    if (t < 0) return
+    passBall.visible = true
+    passBall.position.set(0, JUMP_TOSS_FROM + GRAVITY * JUMP_PEAK_TIME * t - (GRAVITY / 2) * t * t, FULL_CENTER_Z)
+    if (t >= JUMP_TIP) tipBall()
+  }
+
+  // 撥球：時機誤差小的那隊把球撥給自己的 1 號，那隊開始進攻；之後各節照交替球權
+  function tipBall() {
+    const j = jump
+    j.tipped = true
+    const playerErr = j.playerAir === null ? Infinity : Math.abs(j.playerAir + JUMP_REACH - JUMP_TIP)
+    const winner = playerErr <= JUMP_MISS && playerErr <= j.aiErr ? 'you' : 'foe'
+    tip = winner
+    newPossession(winner)
+    frontcourt = false
+    backTime = 0
+    const from = team(winner)[0]
+    const to = team(winner)[1]
+    const start = new THREE.Vector3(0, JUMP_TIP_HEIGHT, FULL_CENTER_Z)
+    const end = to.pos.clone().setY(1.15)
+    const spinAxis = new THREE.Vector3(end.x - start.x, 0, end.z - start.z).normalize().cross(UP)
+    pass = { from, to, t: 0, delay: 0, released: true, start, end, spinAxis, duration: Math.max(0.2, start.distanceTo(end) / PASS_SPEED) }
+    passBall.position.copy(start)
+    onSound('catch')
+    const late = j.playerAir !== null && playerErr > JUMP_MISS ? '（時機差太多）' : j.playerAir === null ? '（沒有起跳）' : ''
+    onMessage(winner === 'you' ? '跳球贏了！我隊先進攻' : `跳球輸了，對手先進攻${late}`)
+    panCamera(0, true)
+    report()
+  }
+
+  // ---------- 全場：喊暫停 ----------
+  // 記連續得分（投籃、罰球都算；對方得分就歸零），我隊連得 RUN_TIMEOUT 分時對手喊暫停
+  function addRun(t, points) {
+    run[t] += points
+    run[other(t)] = 0
+    if (t === 'you' && run.you >= RUN_TIMEOUT) callTimeout('foe')
+  }
+
+  // 第 4 節（含延長賽）最後 LATE_SECONDS 秒
+  const lateGame = () => quarter >= F.quarters && gameClock <= LATE_SECONDS
+  // t 這隊 p 這個發球點在不在自己的後場
+  const inOwnBack = (t, p) => (FULL_CENTER_Z - p.z) * HOOP_DIR[hoopOf(t)] <= 0
+  // t 這隊的前場發球線（離前場底線 THROW_IN_LINE m 的邊線外；side 是哪一側的邊線）
+  function throwInLine(t, side) {
+    const h = hoopOf(t)
+    const baseline = HOOP_Z[h] - HOOP_DIR[h] * COURT.BASKET_TO_BASELINE
+    return new THREE.Vector3((side || -1) * (COURT.HALF_WIDTH + INBOUND_OUT), 0, baseline + HOOP_DIR[h] * THROW_IN_LINE)
+  }
+
+  function callTimeout(t) {
+    const say = (m) => (t === 'you' ? onMessage(m) : null)
+    // 這一節時間到了（等空中的球判定、或已經在節間）就不能喊，免得次數被扣了卻沒有暫停
+    if (!F.full || periodOver || phase === 'over' || phase === 'jump' || phase === 'freeThrow') return say('現在不能喊暫停'), false
+    if (timeouts[t] <= 0) return say('暫停次數用完了'), false
+    if (quarter === F.quarters && lateGame() && lateUsed[t] >= TIMEOUTS.late) return say(`第 ${F.quarters} 節最後 2 分鐘最多喊 ${TIMEOUTS.late} 次暫停`), false
+    const state = controls.state()
+    const live = phase === 'play' || (phase === 'inbound' && !pass)
+    if (phase === 'play' && (!holder || holder.team !== t || holder.act || pass || (isCtrl(holder) && state.shooting))) {
+      return say('要在死球或我隊持球時才能喊暫停'), false
+    }
+    if (phase === 'inbound' && (pass || offense !== t)) return say('要在死球或我隊持球時才能喊暫停'), false
+    timeouts[t]--
+    if (quarter === F.quarters && lateGame()) lateUsed[t]++
+    run.you = run.foe = 0
+    controls.rest()
+    onSound('whistle')
+    onMoment('timeout')
+    const message = `${teamName(t)}喊暫停（還剩 ${timeouts[t]} 次）`
+    if (live) {
+      // 同一隊在最近的線外繼續發球，進攻時間照喊暫停時的
+      const at = phase === 'inbound' ? inbound.spot.clone() : throwInSpot(ballSpot(state) ?? holder.pos)
+      if (holder === ctrl) controls.loseBall()
+      deadBall(offense, message, TIMEOUT_SECONDS, at, { clock: shotClock, back: frontcourt ? null : backTime })
+    } else {
+      wait += TIMEOUT_SECONDS
+      laterMessage = message // 進球後對手喊的暫停：下一格才顯示，免得被投籃結果的訊息蓋掉
+    }
+    // 第 4 節、延長賽最後 2 分鐘：喊暫停的隊要在後場發球的話，改在前場發球線發（進攻時間剩 14 秒以上的改成 14）
+    if (lateGame() && next === t && nextSpot && !nextFT && inOwnBack(t, nextSpot)) {
+      nextSpot = throwInLine(t, Math.sign(nextSpot.x))
+      if (nextClock !== null) nextClock = Math.min(nextClock, F.shortClock)
+    }
+    report()
+    return true
+  }
+
   // 全場：一節結束。打完規定的節數、分數不同就結束比賽；不然進下一節（平手是延長賽），兩隊輪流先進攻
   function endPeriod() {
     periodOver = false
@@ -1627,9 +1817,20 @@ export function createTeamMatch({
     gameClock = quarter > F.quarters ? F.overtimeSeconds : F.quarterSeconds
     if (quarter <= F.quarters) teamFouls.you = teamFouls.foe = 0 // 團隊犯規每節重算，延長賽接著算第 4 節的
     tip = other(tip)
+    // 下半場：兩隊換邊、暫停次數重給；延長賽每節 1 次（方向同下半場）
+    const half = quarter === Math.floor(F.quarters / 2) + 1
+    if (half) swapped = true
+    if (half || quarter > F.quarters) {
+      for (const t of ['you', 'foe']) {
+        timeouts[t] = quarter > F.quarters ? TIMEOUTS.overtime : TIMEOUTS.second
+        lateUsed[t] = 0
+      }
+    }
     controls.takeBall()
-    deadBall(tip, quarter > F.quarters ? '平手，進入延長賽' : `第 ${quarter - 1} 節結束`, PERIOD_DELAY)
+    const message = quarter > F.quarters ? '平手，進入延長賽' : half ? '上半場結束，下半場兩隊換邊' : `第 ${quarter - 1} 節結束`
+    deadBall(tip, message, PERIOD_DELAY)
     report()
+    if (half) onHalftime({ score: { ...score }, stats: JSON.parse(JSON.stringify(stats)) })
   }
 
   // 進攻時間：進攻方拿著球（或傳球中）時倒數，剩 3 秒起每秒滴答，歸零換球權
@@ -1698,6 +1899,7 @@ export function createTeamMatch({
     } else if (fouled) deadBall(t, null, NEXT_DELAY, null, { freeThrows: { shooter, count: 1 } })
     else if (F.full) deadBall(other(t), null, FULL_SCORE_DELAY, baselineSpot(hoopOf(t)))
     else deadBall(other(t), null, SCORE_DELAY)
+    if (F.full) addRun(t, points)
     return points
   }
 
@@ -1712,12 +1914,18 @@ export function createTeamMatch({
     gameClock = F.quarterSeconds ?? 0
     periodOver = false
     tip = 'you'
+    swapped = false
+    for (const t of ['you', 'foe']) {
+      timeouts[t] = TIMEOUTS.first
+      lateUsed[t] = run[t] = 0
+    }
     controls.rest()
-    if (F.full) beginFull('you')
+    if (F.full) beginJump()
     else begin('you')
   }
 
   function setLevel(name) {
+    levelName = LEVELS[name] ? name : 'normal'
     L = { ...(LEVELS[name] ?? LEVELS.normal), ...(TEAM_LEVELS[name] ?? TEAM_LEVELS.normal) }
   }
 
@@ -1824,6 +2032,10 @@ export function createTeamMatch({
     },
     // 被吹投籃犯規的那一球不能再空中補蓋
     canBlock: () => !pendingFoul,
+    // 跳球時站在原地（只能按空白鍵起跳）
+    get anchored() {
+      return phase === 'jump'
+    },
     // 球出界（at 是出界的位置）。被犯規的那一球不算出界，判定完去罰球
     onBallOut(by, at) {
       if (phase !== 'play' || pendingFoul) return
@@ -1912,6 +2124,12 @@ export function createTeamMatch({
       coach = next
       if (coach?.offense && phase !== 'over' && (offense !== coach.offense || phase === 'dead')) deadBall(coach.offense, null, COACH_SERVE)
     },
+    // 重播前把全場鏡頭靠近時藏起來的籃架、圍欄都顯示出來
+    revealAll() {
+      for (const part of [...hoopParts.flat(), ...fenceParts]) part.visible = true
+    },
+    // 全場：喊暫停（t 是 'you' 或 'foe'）；不能喊時顯示原因、回傳 false
+    timeout: (t = 'you') => callTimeout(t),
     // 教學：對手持球的人在哪（跟防那一步量距離用；不是對手持球就是 null）
     foeHolder: () => (holder && holder.team !== ctrl.team ? holder.pos : null),
     // 全場：這一節還剩幾秒

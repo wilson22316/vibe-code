@@ -102,7 +102,14 @@ let skipReplay = false // 這場結束時不重播（全場是時間到結束，
 // 重播：tape 是最近幾秒每一格的紀錄（{ t 遊戲時間, you, foe }），replay 是正在重播的進度
 let tape = []
 let gameTime = 0
-let replay = null // { t 播到的遊戲時間, i 目前在 tape 的第幾格 }
+let replay = null // { t 播到的遊戲時間, i 目前在 replayTape 的第幾格, end 重播完要回到的樣子 }
+let replayTape = [] // 正在重播的紀錄（1 對 1、3 對 3 是最後幾秒的 tape；5 對 5 是最後一個進球的 lastGoal.tape）
+// 5 對 5 是時間到結束，最後一刻不一定有進球：每次投進（罰球不算）後再記 GOAL_AFTER 秒，把那段 tape 存成 lastGoal，比賽結束時重播它
+const GOAL_AFTER = 0.8
+let goalCapture = null // { at 記到第幾秒, from 出手的位置, rim 進的那個籃框 }
+let lastGoal = null // { tape, from, rim }
+// 5 對 5 的中場休息：{ score, stats }（上半場的比分和數據），按「開始下半場」才繼續
+const halftime = ref(null)
 const replaying = ref(false)
 // 計分板最下面那行：要清球時提醒，不然顯示賽末點或獲勝分數（5 對 5 是第幾節，罰球時是第幾球）
 const boardNote = computed(() => {
@@ -141,10 +148,15 @@ const duel = versus
             moment('block')
             showBanner('BLOCK!')
           } else if (kind === 'fire') showBanner('ON FIRE!', 'fire')
+          else if (kind === 'timeout') showBanner('TIME OUT')
+        },
+        onHalftime(value) {
+          saveGoal() // 第 2 節壓哨球：休息前先存起來（下半場開球會把人擺回去）
+          halftime.value = value
         },
         onEnd(who, stats, options = {}) {
           ended = true
-          skipReplay = options.replay === false
+          skipReplay = options.replay === false // 5 對 5 在慢動作結束時才決定（見 frame：壓哨球要等它記完）
           moment('final')
           showBanner(who === 'you' ? 'YOU WIN!' : 'GAME OVER', who === 'you' ? 'fire' : '')
           const won = who === 'you'
@@ -199,6 +211,9 @@ const controls = createPracticeControls({
     stats.value = { shots, makes }
     const points = duel?.result(result)
     showToast(points ? `${message} +${points}` : message, made)
+    if (full && points && result.kind !== 'set') {
+      goalCapture = { at: gameTime + GOAL_AFTER, from: { x: result.spot.x, z: result.spot.z }, rim: { x: controls.rim.x, z: controls.rim.z } }
+    }
     tutorial?.result(result)
     drill?.result(result)
     if (made && result.kind === 'Dunk' && !ended) moment('dunk')
@@ -222,6 +237,9 @@ function startGame(name) {
   replay = null
   replaying.value = false
   tape = []
+  goalCapture = null
+  lastGoal = null
+  halftime.value = null
   elapsed.value = 0
   duel.restart()
 }
@@ -254,12 +272,21 @@ function record(step) {
   gameTime += step
   tape.push({ t: gameTime, you: controls.snapshot(), foe: duel.snapshot() })
   while (tape[0].t < gameTime - REPLAY.seconds) tape.shift()
+  if (goalCapture && gameTime >= goalCapture.at) saveGoal()
+}
+
+// 把還在記的那一球存成 lastGoal（記滿 GOAL_AFTER 秒，或比賽、上半場在記完前就結束了：壓哨球）
+function saveGoal() {
+  if (!goalCapture) return
+  lastGoal = { tape: tape.slice(), from: goalCapture.from, rim: goalCapture.rim }
+  goalCapture = null
 }
 
 function startReplay() {
-  // 鏡頭：從得分的人（重播開始時的位置）到籃框的線，往側面退開
-  const rim = controls.rim
-  const from = tape[0][endWinner]
+  // 鏡頭：從得分的人（重播開始時的位置，5 對 5 是最後一個進球出手的位置）到籃框的線，往側面退開
+  replayTape = full ? lastGoal.tape : tape
+  const rim = full ? lastGoal.rim : controls.rim
+  const from = full ? lastGoal.from : tape[0][endWinner]
   const dx = rim.x - from.x
   const dz = rim.z - from.z
   const length = Math.hypot(dx, dz) || 1
@@ -274,7 +301,10 @@ function startReplay() {
     REPLAY.height,
     midZ + ((-dx * flip) / length) * away,
   ]
-  replay = { t: tape[0].t, i: 0, camera, look: [midX, REPLAY.look, midZ] }
+  // 重播完回到現在的樣子（5 對 5 重播的是之前的進球，不是最後一刻）
+  const end = { you: controls.snapshot(), foe: duel.snapshot() }
+  replay = { t: replayTape[0].t, i: 0, camera, look: [midX, REPLAY.look, midZ], end }
+  duel.revealAll?.() // 全場鏡頭靠近時藏起來的籃架、圍欄先全部顯示
   replaying.value = true
   court.setSpeed(1)
 }
@@ -282,22 +312,22 @@ function startReplay() {
 // 重播中的每一格：把雙方和球擺回紀錄的樣子（兩格之間內插），鏡頭換到籃框側前方
 function runReplay(delta) {
   replay.t += delta * REPLAY.speed
-  while (replay.i < tape.length - 2 && tape[replay.i + 1].t <= replay.t) replay.i++
-  const a = tape[replay.i]
-  const b = tape[replay.i + 1] ?? a
+  while (replay.i < replayTape.length - 2 && replayTape[replay.i + 1].t <= replay.t) replay.i++
+  const a = replayTape[replay.i]
+  const b = replayTape[replay.i + 1] ?? a
   const k = b.t > a.t ? Math.min(1, Math.max(0, (replay.t - a.t) / (b.t - a.t))) : 0
   controls.restore(a.you, b.you, k)
   duel.restore(a.foe, b.foe, k)
   controls.replayNet(delta * REPLAY.speed) // 籃網照重播的球再晃一次
   court.camera.position.set(...replay.camera)
   court.camera.lookAt(...replay.look)
-  if (replay.t >= tape[tape.length - 1].t) endReplay()
+  if (replay.t >= replayTape[replayTape.length - 1].t) endReplay()
 }
 
 // 重播結束（或被跳過）：回到最後一格、動作照常繼續，跳出結果
 function endReplay() {
   if (!replay) return
-  const last = tape[tape.length - 1]
+  const last = replay.end
   controls.restore(last.you, last.you, 0, true)
   duel.restore(last.foe, last.foe, 0, true)
   replay = null
@@ -314,7 +344,8 @@ function frame(delta) {
   // 練習項目的倒數、計時（倒數中不能動，但時間要走）
   if (drill && !paused.value && !status.value) drill.update(delta, controls.state())
   // 暫停中、還沒選難度、教學完成畫面，或練習項目倒數中、結束時
-  const waiting = paused.value || (duel && !level.value) || Boolean(lesson.value?.finished) || Boolean(drill?.frozen())
+  const waiting =
+    paused.value || (duel && !level.value) || Boolean(lesson.value?.finished) || Boolean(drill?.frozen()) || Boolean(halftime.value)
   let scale = 1
   if (hitStopLeft > 0 && !waiting) {
     hitStopLeft -= delta
@@ -341,6 +372,11 @@ function frame(delta) {
   if (!duel) return
   if (!winner.value) record(step)
   if (endWinner && !winner.value && slowLeft <= 0) {
+    // 5 對 5：有進過球就重播最後一個進球（壓哨球記到慢動作結束為止）
+    if (full) {
+      saveGoal()
+      skipReplay = !lastGoal
+    }
     if (skipReplay) winner.value = endWinner
     else startReplay()
     return
@@ -364,7 +400,9 @@ function onKey(event) {
   if (event.code === 'KeyV' && !event.repeat && !status.value && !paused.value && !(duel && !level.value)) {
     showToast(`視角：${controls.nextView()}`, false)
   }
-  if (event.key === 'Escape' && !lesson.value?.finished && drillView.value?.phase !== 'over') setPaused(!paused.value)
+  if (event.key === 'Escape' && !lesson.value?.finished && drillView.value?.phase !== 'over' && !halftime.value) setPaused(!paused.value)
+  // 5 對 5：T 喊暫停
+  if (event.code === 'KeyT' && !event.repeat && full && level.value && !paused.value && !winner.value && !halftime.value && !status.value) duel.timeout('you')
   if (event.code === 'Enter' && tutorial && !paused.value) tutorial.skip() // 教學：跳過這一步
 }
 
@@ -416,6 +454,7 @@ onBeforeUnmount(() => {
       <span v-if="full" class="fouls" :class="{ bonus: (match.fouls?.you ?? 0) >= format.foulBonus }">
         犯規 <b class="led" data-ghost="8">{{ match.fouls?.you ?? 0 }}</b>
       </span>
+      <span v-if="full" class="fouls">暫停 <b class="led" data-ghost="8">{{ match.timeouts?.you ?? 0 }}</b></span>
     </div>
     <div class="middle">
       <span class="arrow" :class="match.offense">
@@ -431,6 +470,7 @@ onBeforeUnmount(() => {
       <span v-if="full" class="fouls" :class="{ bonus: (match.fouls?.foe ?? 0) >= format.foulBonus }">
         犯規 <b class="led" data-ghost="8">{{ match.fouls?.foe ?? 0 }}</b>
       </span>
+      <span v-if="full" class="fouls">暫停 <b class="led" data-ghost="8">{{ match.timeouts?.foe ?? 0 }}</b></span>
     </div>
   </div>
   <div v-else-if="!drill" class="stats">
@@ -475,6 +515,7 @@ onBeforeUnmount(() => {
     <span v-if="duel"><kbd>A</kbd> 防守時按住自動跟防</span>
     <span v-if="duel"><kbd>D</kbd> 抄球（防守時）</span>
     <span v-if="format"><kbd>F</kbd> 傳球（持球時，方向鍵選隊友）／要球（沒球時）</span>
+    <span v-if="full"><kbd>T</kbd> 喊暫停（死球或我隊持球時）</span>
     <span><kbd>左鍵拖曳</kbd> 旋轉視角・<kbd>滾輪</kbd> 縮放</span>
     <span><kbd>V</kbd> 切換視角</span>
     <span><kbd>Esc</kbd> 暫停</span>
@@ -566,6 +607,25 @@ onBeforeUnmount(() => {
   </div>
   <!-- 教學完成 -->
   <!-- 練習項目結束 -->
+  <!-- 5 對 5 中場休息：上半場比分和數據 -->
+  <div v-else-if="halftime" class="pause">
+    <section class="panel">
+      <h2>中場休息</h2>
+      <p class="summary">{{ NAMES[0] }} {{ halftime.score.you }} : {{ halftime.score.foe }} {{ NAMES[1] }}・下半場兩隊換邊</p>
+      <table class="numbers">
+        <thead><tr><th></th><th>{{ NAMES[0] }}</th><th>{{ NAMES[1] }}</th></tr></thead>
+        <tbody>
+          <tr><th>投籃</th><td>{{ halftime.stats.you.makes }}/{{ halftime.stats.you.shots }}</td><td>{{ halftime.stats.foe.makes }}/{{ halftime.stats.foe.shots }}</td></tr>
+          <tr><th>命中率</th><td>{{ rate(halftime.stats.you) }}</td><td>{{ rate(halftime.stats.foe) }}</td></tr>
+          <tr><th>三分球</th><td>{{ halftime.stats.you.twos }}</td><td>{{ halftime.stats.foe.twos }}</td></tr>
+          <tr><th>籃板</th><td>{{ halftime.stats.you.rebounds }}</td><td>{{ halftime.stats.foe.rebounds }}</td></tr>
+          <tr><th>抄截</th><td>{{ halftime.stats.you.steals }}</td><td>{{ halftime.stats.foe.steals }}</td></tr>
+          <tr><th>火鍋</th><td>{{ halftime.stats.you.blocks }}</td><td>—</td></tr>
+        </tbody>
+      </table>
+      <button type="button" class="item" @click="halftime = null">開始下半場</button>
+    </section>
+  </div>
   <div v-else-if="drillView?.phase === 'over'" class="pause">
     <section class="panel">
       <h2>{{ drillView.title }}結束</h2>
